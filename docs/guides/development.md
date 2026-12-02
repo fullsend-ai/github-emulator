@@ -8,7 +8,7 @@ Start with step 1. If you only want a running server, the
 
 - [`uv`](https://docs.astral.sh/uv/)
 - Python 3.11 or later (`requires-python = ">=3.11"`)
-- Node 22 with npm (only for the web UI)
+- Node 22 or 24 with npm (only for the web UI)
 - Optional: Docker or Podman, for the container stack
 
 ## Steps
