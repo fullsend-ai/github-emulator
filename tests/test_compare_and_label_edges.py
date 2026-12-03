@@ -374,6 +374,60 @@ async def test_cross_fork_file_urls_lead_to_the_head_commit(client, db_session, 
     assert base64.b64decode(followed.json()["content"]) == b"from the fork\n"
 
 
+def _commit_urls(commit):
+    """The API URLs on a compare commit object that the emulator serves
+    (it has no commit comments route, so ``comments_url`` is checked apart)."""
+    return [
+        commit["url"], commit["commit"]["url"], commit["commit"]["tree"]["url"],
+        *(parent["url"] for parent in commit["parents"]),
+    ]
+
+
+async def test_cross_fork_commit_urls_lead_to_the_repository_that_holds_them(
+    client, db_session, test_token, admin_token,
+):
+    """A fork-only commit is not in the base repository, so each commit's URLs
+    point at the repository that holds it, and following them works for the
+    caller, whichever side the fork is on."""
+    admin = auth_headers(admin_token)
+    await client.post(f"{API}/user/repos", json={"name": "commit-links", "auto_init": True}, headers=auth_headers(test_token))
+    assert (await client.post(f"{API}/repos/testuser/commit-links/forks", json={}, headers=admin)).status_code == 202
+    main = await _main_sha(client, admin_token, "admin/commit-links")
+    await _branch(client, admin_token, "admin/commit-links", "work", main)
+    head = await _put(client, admin_token, "admin/commit-links", "notes.txt", "from the fork\n", "work")
+    assert (await client.patch(f"{API}/repos/admin/commit-links", json={"private": True}, headers=admin)).status_code == 200
+
+    async def follow(urls):
+        for url in urls:
+            followed = await client.get(f"{API}{url.split('/api/v3', 1)[1]}", headers=admin)
+            assert followed.status_code == 200, (url, followed.text)
+
+    # The fork is the head side: its commits are in the fork.
+    resp = await client.get(f"{API}/repos/testuser/commit-links/compare/main...admin:work", headers=admin)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    (commit,) = body["commits"]
+    assert commit["sha"] == head
+    assert all("/repos/admin/commit-links/" in url for url in _commit_urls(commit))
+    assert "/admin/commit-links/commit/" in commit["html_url"]
+    assert "/repos/admin/commit-links/" in commit["comments_url"]
+    assert all("/repos/testuser/commit-links/" in url for url in _commit_urls(body["base_commit"]))
+    await follow(_commit_urls(commit))
+    await follow(_commit_urls(body["base_commit"]) + _commit_urls(body["merge_base_commit"]))
+
+    # The fork is the base side: the base and merge base commits are in the fork.
+    resp = await client.get(f"{API}/repos/testuser/commit-links/compare/admin:work...main", headers=admin)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["base_commit"]["sha"] == head
+    assert all("/repos/admin/commit-links/" in url for url in _commit_urls(body["base_commit"]))
+    assert "/admin/commit-links/commit/" in body["base_commit"]["html_url"]
+    assert "/repos/admin/commit-links/" in body["base_commit"]["comments_url"]
+    await follow(_commit_urls(body["base_commit"]) + _commit_urls(body["merge_base_commit"]))
+
+
 async def test_an_object_view_leaves_out_a_path_with_a_line_break(tmp_path):
     from app.services import cross_repo_pulls
 
