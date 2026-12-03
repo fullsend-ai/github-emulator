@@ -233,6 +233,53 @@ def test_job_token_lifetime(timeout_minutes, seconds):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("job_timeout", "stored", "seconds"),
+    [({"timeout-minutes": 30}, 30, 35 * 60), ({}, None, 365 * 60)],
+)
+async def test_the_job_token_lives_for_the_jobs_own_timeout(
+    client, db_session, test_user, test_token, job_timeout, stored, seconds
+):
+    """timeout-minutes from the workflow reaches the job and its token."""
+    import base64
+    import json
+
+    from app.services.job_token_service import job_token_lifetime
+
+    resp = await client.post(
+        f"{API}/user/repos", json={"name": "uses-step-repo"}, headers=auth_headers(test_token)
+    )
+    assert resp.status_code == 201
+    repo = (await db_session.execute(
+        select(Repository).where(Repository.full_name == "testuser/uses-step-repo")
+    )).scalar_one()
+    workflow = Workflow(repo_id=repo.id, name="Timeout", path=".github/workflows/timeout.yml")
+    db_session.add(workflow)
+    await db_session.flush()
+    await create_workflow_run(
+        db_session, workflow, {
+            "name": "Timeout", "on": ["push"],
+            "jobs": {"build": {
+                "runs-on": ["self-hosted", "linux"], **job_timeout,
+                "steps": [{"run": "echo"}],
+            }},
+        }, event="push", payload={"ref": "refs/heads/main"}, actor=test_user,
+        head_sha="abc123", head_branch="main",
+    )
+    await db_session.commit()
+
+    job = (await db_session.execute(select(WorkflowJob))).scalars().one()
+    assert job.timeout_minutes == stored
+    assert job_token_lifetime(job) == seconds
+
+    body = await _claim_job(client, test_token)
+    token = body["variables"]["system.github.token"]["Value"]
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    assert claims["exp"] - claims["iat"] == seconds
+
+
+@pytest.mark.asyncio
 async def test_an_event_for_another_plan_is_not_found(client, db_session, uses_workflow, test_token):  # noqa: F811
     body = await _claim_job(client, test_token)
     token = body["variables"]["system.github.token"]["Value"]

@@ -276,6 +276,21 @@ def fail_refused_job(job: WorkflowJob, why: str) -> None:
         log.write(f"##[error]{why}\n")
 
 
+def _timeout_minutes(value: object) -> int | None:
+    """A job's ``timeout-minutes`` as a positive whole number, or None.
+
+    None stands for GitHub's default (360). An expression or any other value
+    that is not a positive number is not evaluated here and gets the default.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, (int, float)) and value > 0:
+        return max(1, int(value))
+    return None
+
+
 def build_job_graph(workflow_yaml: dict) -> list[dict]:
     """Parse jobs section into a dependency-ordered list."""
     jobs_config = workflow_yaml.get("jobs", {})
@@ -347,7 +362,7 @@ def build_job_graph(workflow_yaml: dict) -> list[dict]:
             "_refused": config.get("_refused"),
             "_needs_aliases": config.get("_needs_aliases") or {},
             "_caller_needs": config.get("_caller_needs") or {},
-            "timeout_minutes": config.get("timeout-minutes", 360),
+            "timeout_minutes": _timeout_minutes(config.get("timeout-minutes")),
         })
 
     return _topo_sort(jobs)
@@ -1818,6 +1833,7 @@ async def create_workflow_run(
                 outputs={},
                 pending_render=pending_render,
                 workflow_ref=job_config.get("_workflow_ref") or None,
+                timeout_minutes=job_config.get("timeout_minutes"),
             )
             db.add(job)
             if job_config.get("_refused") and not needs and conclusion is None:
