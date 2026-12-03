@@ -1190,6 +1190,49 @@ def _reset_broker_state() -> None:
         state.clear()
 
 
+async def _restore_hold(runner: Runner, last_message_id: str, db) -> None:
+    """Rebuild the hold of a busy runner whose hold a restart forgot.
+
+    ``_holding`` lives in process memory; a restart empties it while the
+    runners keep running their jobs. Without the hold, an Online poll from a
+    runner that had not yet polled as Busy freed it once its job was
+    cancelled (a cancelled job is no longer in progress), and a job deleted
+    with its repository left nothing to send a cancellation for. Either way
+    the cancellation never reached the runner.
+
+    The held job is the runner's newest job still in progress or cancelled.
+    Failing that, it is the job the runner's last message names (its job
+    message id is the job id; a cancellation's id is offset), when that job
+    no longer exists.
+    """
+    if runner.id in _holding:
+        return
+    await db.refresh(runner, attribute_names=["busy", "status"])
+    if not (runner.busy or runner.status == "busy"):
+        return
+    job_id = (await db.execute(
+        select(WorkflowJob.id)
+        .where(
+            WorkflowJob.runner_id == runner.id,
+            or_(WorkflowJob.status == "in_progress", WorkflowJob.conclusion == "cancelled"),
+        )
+        .order_by(WorkflowJob.started_at.desc(), WorkflowJob.id.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if job_id is None and last_message_id.isdigit():
+        named = int(last_message_id)
+        if named >= _CANCELLATION_MESSAGE_BASE:
+            named -= _CANCELLATION_MESSAGE_BASE
+        if named > 0 and (await db.execute(
+            select(WorkflowJob.id).where(WorkflowJob.id == named)
+        )).scalar_one_or_none() is None:
+            job_id = named
+    if job_id is None:
+        return
+    _holding[runner.id] = (job_id, _workflow_guid("job", job_id))
+    logger.info("Runner %s is busy with no job held in memory; holding job %s again", runner.name, job_id)
+
+
 async def _pending_cancellation(runner: Runner, db) -> dict | None:
     """A JobCancellation message for the job this runner holds, once the job
     was cancelled while it ran (a newer job superseding it under
@@ -1602,6 +1645,8 @@ async def dt_get_messages(
             if _poll_generation.get(runner_id) != generation or await request.is_disconnected():
                 # A newer poll from this runner replaced this one.
                 return Response(status_code=204)
+            # After a restart, before anything reads the hold.
+            await _restore_hold(runner, last_message_id, db)
             # Every pass, not only the first: a lost hand-out is decided once
             # its acknowledgement window has passed.
             await _settle_idle_runner(runner, status, last_message_id, db)

@@ -1,0 +1,49 @@
+{
+  "runner_version": "2.338.2",
+  "source": "https://github.com/actions/runner/tree/v2.338.2",
+  "note": "Data contracts the upstream runner deserializes broker messages into, copied from the sources at the tag above. Newtonsoft matches member names case-insensitively and ignores unknown keys. Re-check every entry against the new tag when the pinned runner version changes.",
+  "contracts": {
+    "TaskAgentMessage": {
+      "source": "src/Sdk/DTWebApi/WebApi/TaskAgentMessage.cs",
+      "members": {
+        "MessageId": "Int64",
+        "MessageType": "String",
+        "IV": "Byte[]",
+        "Body": "String"
+      }
+    },
+    "JobCancelMessage": {
+      "source": "src/Sdk/DTWebApi/WebApi/JobCancelMessage.cs",
+      "message_type": "JobCancellation",
+      "members": {
+        "JobId": "Guid",
+        "Timeout": "TimeSpan"
+      }
+    },
+    "WrappedException": {
+      "source": "src/Sdk/WebApi/WebApi/WrappedException.cs",
+      "members": {
+        "CustomProperties": "Object",
+        "InnerException": "Object",
+        "Message": "String",
+        "HelpLink": "String",
+        "TypeName": "String",
+        "TypeKey": "String",
+        "ErrorCode": "Int32",
+        "EventId": "Int32",
+        "StackTrace": "String"
+      }
+    }
+  },
+  "exceptions": {
+    "TaskAgentJobNotFoundException": {
+      "source": "src/Sdk/DTWebApi/WebApi/Exceptions.cs",
+      "type_key": "TaskAgentJobNotFoundException",
+      "type_name": "GitHub.DistributedTask.WebApi.TaskAgentJobNotFoundException"
+    }
+  },
+  "delete_message": {
+    "source": "src/Sdk/DTGenerated/Generated/TaskAgentHttpClientBase.cs",
+    "message_id": "Int64"
+  }
+}

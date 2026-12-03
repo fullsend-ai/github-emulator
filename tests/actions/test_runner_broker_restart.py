@@ -1,0 +1,133 @@
+"""A broker restart does not lose the cancellation of a job a runner runs.
+
+The broker keeps which job each runner holds, and which messages it
+acknowledged, in process memory (see docs/guides/runner-broker-protocol.md).
+A restart forgets them while the runners keep running their jobs. Two
+cancellations were then never sent:
+
+- a runner handed a job before the restart, which had not yet polled as
+  Busy, was marked idle by its next Online poll once the job was
+  cancelled, as a cancelled job is no longer in progress;
+- a job deleted with its repository left nothing in the database to send a
+  cancellation for.
+
+Each test resets the broker state, as a restart does, between the hand-out
+and the cancellation.
+"""
+
+import json
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.api import actions_distributed_task as dt
+from app.models.actions import Runner, WorkflowJob
+from tests.actions.test_runner_broker_races import _ack, _cancel, _runner, _take_job
+from tests.actions.test_runner_lost_handout import _poll, _workflow
+
+
+@pytest.fixture(autouse=True)
+def _fast_broker(monkeypatch):
+    monkeypatch.setattr(dt, "_POLL_SECONDS", 0.5)
+    monkeypatch.setattr(dt, "_POLL_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr(dt, "_ACK_WINDOW", dt.timedelta(seconds=0.2))
+    dt._reset_broker_state()
+    yield
+    dt._reset_broker_state()
+
+
+async def _runner_busy(db_session, runner_id) -> bool:
+    db_session.expire_all()
+    return (await db_session.execute(select(Runner).where(Runner.id == runner_id))).scalar_one().busy
+
+
+def _restart():
+    # What a restart of the emulator process does to the broker.
+    dt._reset_broker_state()
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_an_online_poll_keeps_the_cancellation_of_a_handed_out_job(
+    client, db_session, test_user, test_token
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=1)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    job_id = await _take_job(client, headers, session_id)
+    _restart()
+    await _cancel(db_session, job_id)
+
+    # The runner has not polled as Busy yet; it names the job it received.
+    resp = await _poll(client, headers, session_id, job_id, "Online")
+    assert resp.status_code == 200
+    assert resp.json()["messageType"] == "JobCancellation"
+    assert resp.json()["messageId"] == dt._CANCELLATION_MESSAGE_BASE + job_id
+    assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", job_id)
+    assert await _runner_busy(db_session, runner_id)
+
+    # Once the runner acknowledges it, its next Online poll frees it.
+    assert (await _ack(client, headers, session_id, resp.json()["messageId"])).status_code == 200
+    assert (await _poll(client, headers, session_id, resp.json()["messageId"], "Online")).status_code == 204
+    assert not await _runner_busy(db_session, runner_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["Online", "Busy"])
+async def test_after_a_restart_the_cancellation_of_a_job_deleted_with_its_repository_is_sent(
+    client, db_session, test_user, test_token, status
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=1)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    job_id = await _take_job(client, headers, session_id)
+    _restart()
+    # What deleting the repository does to its jobs while the runner runs one.
+    await db_session.execute(delete(WorkflowJob).where(WorkflowJob.id == job_id))
+    await db_session.commit()
+
+    resp = await _poll(client, headers, session_id, job_id, status)
+    assert resp.status_code == 200
+    assert resp.json()["messageType"] == "JobCancellation"
+    assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", job_id)
+    assert await _runner_busy(db_session, runner_id)
+
+    # Acknowledged, the runner's next Online poll frees it.
+    assert (await _ack(client, headers, session_id, resp.json()["messageId"])).status_code == 200
+    assert (await _poll(client, headers, session_id, resp.json()["messageId"], "Online")).status_code == 204
+    assert not await _runner_busy(db_session, runner_id)
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_runner_still_running_its_job_stays_busy(
+    client, db_session, test_user, test_token
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=1)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    job_id = await _take_job(client, headers, session_id)
+    _restart()
+
+    assert (await _poll(client, headers, session_id, job_id, "Online")).status_code == 204
+    assert await _runner_busy(db_session, runner_id)
+    assert dt._holding[runner_id] == (job_id, dt._workflow_guid("job", job_id))
+    db_session.expire_all()
+    job = (await db_session.execute(select(WorkflowJob).where(WorkflowJob.id == job_id))).scalar_one()
+    assert (job.status, job.runner_id) == ("in_progress", runner_id)
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_an_idle_runner_naming_a_deleted_job_holds_nothing(
+    client, db_session, test_user, test_token
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=1)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    job_id = await _take_job(client, headers, session_id)
+    # The runner reports the job's end, then the repository is deleted.
+    assert (await client.delete(
+        f"/_apis/distributedtask/pools/1/jobrequests/{job_id}",
+        params={"result": "Succeeded"}, headers=headers,
+    )).status_code == 204
+    await db_session.execute(delete(WorkflowJob).where(WorkflowJob.id == job_id))
+    await db_session.commit()
+    _restart()
+
+    assert (await _poll(client, headers, session_id, job_id, "Online")).status_code == 204
+    assert runner_id not in dt._holding
+    assert not await _runner_busy(db_session, runner_id)
