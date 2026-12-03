@@ -482,6 +482,12 @@ async def test_neither_runner_path_offers_a_fork_run_an_oidc_token(
         if body and body.get("event") == "pull_request":
             claimed = body
             break
+        # A runner runs one job at a time: finish this one before the next.
+        done = await client.post(
+            f"{API}/repos/{body['repository']}/actions/runner/jobs/{body['job_id']}/complete",
+            headers=runner_headers, json={"conclusion": "success", "steps": []},
+        )
+        assert done.status_code == 200, done.text
     assert claimed is not None
     assert claimed["id_token"] is False
     assert claimed["permissions"].get("id-token") != "write"

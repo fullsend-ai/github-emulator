@@ -258,3 +258,123 @@ async def test_a_custom_runner_poll_claims_a_job_queued_after_an_empty_pass(
 
     assert isinstance(result, dict), result
     assert result["job_id"] == job_id
+
+
+@pytest.fixture
+async def two_queued_jobs(client, db_session, test_user, test_token):
+    resp = await client.post(
+        f"{API}/user/repos",
+        json={"name": "claim-race-repo"},
+        headers=auth_headers(test_token),
+    )
+    assert resp.status_code == 201
+    repo = (await db_session.execute(
+        select(Repository).where(Repository.full_name == "testuser/claim-race-repo")
+    )).scalar_one()
+
+    workflow = Workflow(repo_id=repo.id, name="CI", path=".github/workflows/ci.yml")
+    db_session.add(workflow)
+    await db_session.flush()
+    job_spec = {"runs-on": ["self-hosted", "linux"], "steps": [{"run": "true"}]}
+    run = await create_workflow_run(
+        db_session,
+        workflow,
+        {"name": "CI", "on": ["push"], "jobs": {"build": job_spec, "test": job_spec}},
+        event="push",
+        payload={"ref": "refs/heads/main"},
+        actor=test_user,
+        head_sha="abc123",
+        head_branch="main",
+    )
+    db_session.add(Runner(
+        name="runner-a", status="online", labels=["self-hosted", "linux"],
+    ))
+    await db_session.commit()
+
+    jobs = (await db_session.execute(
+        select(WorkflowJob).where(WorkflowJob.run_id == run.id)
+    )).scalars().all()
+    assert [job.status for job in jobs] == ["queued", "queued"]
+    return jobs
+
+
+@pytest.mark.parametrize("claim", [_poll_dispatch, _poll_distributed],
+                         ids=["custom-runner-poll", "distributed-task-poll"])
+async def test_two_polls_from_one_runner_claim_one_job(
+    db_engine, db_session, two_queued_jobs, claim,
+):
+    """The job claim is conditional, but the runner was marked busy without
+    a condition: two polls from one runner each claimed a different job."""
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    b_selected = asyncio.Event()
+    a_claimed = asyncio.Event()
+
+    async with factory() as session_a, factory() as session_b:
+        runner_a = (await session_a.execute(
+            select(Runner).where(Runner.name == "runner-a")
+        )).scalar_one()
+        # The same runner, loaded by the second poll before either claims.
+        runner_b = (await session_b.execute(
+            select(Runner).where(Runner.name == "runner-a")
+        )).scalar_one()
+
+        _gate_after_candidate_select(session_a, b_selected.wait)
+
+        async def b_after_select():
+            b_selected.set()
+            await a_claimed.wait()
+
+        _gate_after_candidate_select(session_b, b_after_select)
+
+        async def poll_a():
+            try:
+                return await claim(runner_a, session_a)
+            finally:
+                a_claimed.set()
+
+        result_a, result_b = await asyncio.wait_for(
+            asyncio.gather(poll_a(), claim(runner_b, session_b)), timeout=15,
+        )
+
+    assert isinstance(result_a, dict), "the first poll should receive a job"
+    assert getattr(result_b, "status_code", None) == 204, (
+        "the second poll handed the runner a second job"
+    )
+
+    job_ids = [job.id for job in two_queued_jobs]
+    db_session.expire_all()
+    jobs = (await db_session.execute(
+        select(WorkflowJob).where(WorkflowJob.id.in_(job_ids))
+    )).scalars().all()
+    assert sorted(job.status for job in jobs) == ["in_progress", "queued"]
+    queued = next(job for job in jobs if job.status == "queued")
+    assert (queued.runner_id, queued.runner_name, queued.started_at) == (None, None, None)
+    runner = (await db_session.execute(
+        select(Runner).where(Runner.name == "runner-a")
+    )).scalar_one()
+    assert (runner.busy, runner.status) == (True, "busy")
+
+
+async def test_a_custom_runner_left_busy_by_a_cancelled_job_still_claims(
+    db_engine, db_session, two_queued_jobs,
+):
+    """A custom runner stops a cancelled job without reporting its end, so it
+    stays marked busy. It holds no job in progress, so the next poll claims."""
+    cancelled, queued = two_queued_jobs
+    runner = (await db_session.execute(
+        select(Runner).where(Runner.name == "runner-a")
+    )).scalar_one()
+    cancelled.status, cancelled.conclusion = "completed", "cancelled"
+    cancelled.runner_id, cancelled.runner_name = runner.id, runner.name
+    runner.busy, runner.status = True, "busy"
+    await db_session.commit()
+
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
+        polling = (await session.execute(
+            select(Runner).where(Runner.name == "runner-a")
+        )).scalar_one()
+        result = await _poll_dispatch(polling, session)
+
+    assert isinstance(result, dict), result
+    assert result["job_id"] == queued.id

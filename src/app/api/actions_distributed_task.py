@@ -1010,7 +1010,11 @@ async def _claim_next_job(
         }.issubset(runner_labels):
             continue
         # Another runner's poll may have claimed this job since it was read.
-        if await _claim_queued_job(db, candidate, runner):
+        claimed = await _claim_queued_job(db, candidate, runner)
+        if claimed is None:
+            # Another poll from this runner handed it a job meanwhile.
+            break
+        if claimed:
             job = candidate
             break
     if job is None:
