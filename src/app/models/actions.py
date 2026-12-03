@@ -186,6 +186,9 @@ class WorkflowJob(Base):
     # until the dependencies complete so they can be rendered with a populated
     # ``needs`` context.
     pending_render: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # The job's ``timeout-minutes``; None means GitHub's default (360). The
+    # upstream runner's job token is issued for this long plus a margin.
+    timeout_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now()

@@ -913,12 +913,16 @@ def _with_gh_enterprise_token(environment: dict) -> dict:
     workflow declared is mirrored, as the same expression so the runner
     resolves it when the step starts: an ambient job token here would outrank
     a narrower token a step mints for itself (the Python runner learnt the
-    same). A workflow that sets the enterprise variables itself wins.
+    same). A workflow that sets either enterprise variable itself wins, and
+    nothing is mirrored: gh reads GH_ENTERPRISE_TOKEN first, so filling it
+    beside a workflow's own GITHUB_ENTERPRISE_TOKEN would override that choice.
     """
+    if "GH_ENTERPRISE_TOKEN" in environment or "GITHUB_ENTERPRISE_TOKEN" in environment:
+        return environment
     token = environment.get("GH_TOKEN") or environment.get("GITHUB_TOKEN")
     if token:
-        environment.setdefault("GH_ENTERPRISE_TOKEN", token)
-        environment.setdefault("GITHUB_ENTERPRISE_TOKEN", token)
+        environment["GH_ENTERPRISE_TOKEN"] = token
+        environment["GITHUB_ENTERPRISE_TOKEN"] = token
     return environment
 
 

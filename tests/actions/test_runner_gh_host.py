@@ -50,6 +50,8 @@ async def gh_workflow(client, db_session, test_user, test_token):
                     {"name": "own-host", "run": "gh api user",
                      "env": {"GH_HOST": "elsewhere.example", "GH_TOKEN": "t",
                              "GH_ENTERPRISE_TOKEN": "explicit"}},
+                    {"name": "own-token", "run": "gh api user",
+                     "env": {"GH_TOKEN": "t", "GITHUB_ENTERPRISE_TOKEN": "chosen"}},
                 ],
             }},
         }, event="push", payload={"ref": "refs/heads/main"}, actor=test_user,
@@ -67,7 +69,7 @@ async def test_steps_point_gh_at_the_emulator_with_the_workflows_token(
     client, gh_workflow, test_token
 ):
     body = await _claim_job(client, test_token)
-    minted, none, own = (_environment(step) for step in body["steps"])
+    minted, none, own, own_token = (_environment(step) for step in body["steps"])
     expected_host = _gh_host(body["contextData"]["github"]["d"][
         [entry["k"] for entry in body["contextData"]["github"]["d"]].index("server_url")
     ]["v"])
@@ -84,3 +86,8 @@ async def test_steps_point_gh_at_the_emulator_with_the_workflows_token(
     # What the workflow sets itself wins.
     assert own["GH_HOST"] == "elsewhere.example"
     assert own["GH_ENTERPRISE_TOKEN"] == "explicit"
+
+    # gh reads GH_ENTERPRISE_TOKEN first: mirroring GH_TOKEN into it would
+    # outrank the GITHUB_ENTERPRISE_TOKEN the workflow chose.
+    assert own_token["GITHUB_ENTERPRISE_TOKEN"] == "chosen"
+    assert "GH_ENTERPRISE_TOKEN" not in own_token

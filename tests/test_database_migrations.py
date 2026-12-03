@@ -455,3 +455,42 @@ def test_runner_registration_broker_column_is_added_to_an_existing_database(tmp_
         ).one()
         assert (row[0], bool(row[1])) == ("old-runner", False)
     engine.dispose()
+
+
+def test_workflow_job_timeout_minutes_column_is_added_to_an_existing_database(tmp_path, monkeypatch):
+    """0022 adds workflow_jobs.timeout_minutes to a database at 0021 and keeps
+    jobs, which get the default (NULL)."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    path = tmp_path / "job-timeout.db"
+    monkeypatch.delenv("GITHUB_EMULATOR_DATABASE_URL", raising=False)
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / "alembic.ini"))
+    config.set_main_option("script_location", str(root / "alembic"))
+    config.set_main_option("sqlalchemy.url", _url(path))
+    command.upgrade(config, "0021_runner_registration_broker")
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("workflow_jobs")}
+        if "timeout_minutes" in columns:
+            connection.execute(text("ALTER TABLE workflow_jobs DROP COLUMN timeout_minutes"))
+        connection.execute(text(
+            "INSERT INTO workflow_jobs (id, run_id, name, status, steps, run_attempt) "
+            "VALUES (6, 6, 'old-job', 'completed', '[]', 1)"
+        ))
+    engine.dispose()
+
+    upgrade_database_sync(_url(path))
+
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("workflow_jobs")}
+        assert "timeout_minutes" in columns
+        row = connection.execute(
+            text("SELECT name, timeout_minutes FROM workflow_jobs WHERE id = 6")
+        ).one()
+        assert tuple(row) == ("old-job", None)
+    engine.dispose()

@@ -18,10 +18,10 @@ from app.models.actions import WorkflowJob
 from app.services.workflow_scheduler import check_run_completion, dispatch_ready_jobs
 from app.services.workflow_service import (
     build_needs_context,
+    create_workflow_run,
     matrix_combinations,
     matrix_job_name,
 )
-from app.services.workflow_service import create_workflow_run
 from tests.actions.test_execution import executable_workflow  # noqa: F401 (fixture)
 
 STEPS = [{"name": "Mint", "run": "echo ${{ matrix.agent }} ${{ matrix.status_repo }}"}]
@@ -93,6 +93,24 @@ async def test_the_matrix_expands_when_its_needs_finish(executable_workflow, db_
     by_name = {r.name: r for r in harness}
     assert by_name["Harness run (review)"].steps[0]["run"] == "echo review o/r"
     assert by_name["Harness run (review)"].needs == ["harness-dispatch"]
+
+
+@pytest.mark.asyncio
+async def test_every_instance_keeps_the_jobs_timeout(executable_workflow, db_session, test_user):  # noqa: F811
+    """The job token's lifetime reads timeout_minutes, so each instance needs it."""
+    _repo, workflow, _ = executable_workflow
+    run = await _run(db_session, workflow, test_user, {
+        "harness-dispatch": _dispatch_job(),
+        "harness-run": {**HARNESS, "timeout-minutes": 30},
+    })
+    rows = await _rows(db_session, run)
+    await _finish(db_session, rows[0], "success", {"matrix": TWO})
+    await dispatch_ready_jobs(db_session, run.id)
+    await db_session.commit()
+
+    harness = [r for r in await _rows(db_session, run) if r.job_key == "harness-run"]
+    assert len(harness) == 2
+    assert [r.timeout_minutes for r in harness] == [30, 30]
 
 
 @pytest.mark.asyncio

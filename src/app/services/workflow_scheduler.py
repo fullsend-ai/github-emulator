@@ -377,6 +377,7 @@ async def _expand_dynamic_matrix(
             outputs_config=dict(job.outputs_config or {}),
             outputs={},
             name=job.name,
+            timeout_minutes=job.timeout_minutes,
         )
         instance_context = {
             **context,
