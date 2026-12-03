@@ -293,7 +293,10 @@ async def compare_commits(
     if not base_sha or not head_sha:
         raise HTTPException(status_code=404, detail="Not Found")
 
-    args = (repository, owner, repo, basehead, base_sha, head_sha, head_fork, page, per_page, request)
+    args = (
+        repository, owner, repo, basehead, base_sha, head_sha, base_fork, head_fork,
+        page, per_page, request,
+    )
     forks = [fork for fork in (base_fork, head_fork) if fork is not None]
     if not forks:
         return await _build_compare(repository.disk_path, *args)
@@ -306,14 +309,17 @@ async def compare_commits(
 
 async def _build_compare(
     git_dir: str, repository, owner: str, repo: str, basehead: str, base_sha: str, head_sha: str,
-    head_fork, page: int | None, per_page: int | None, request: Request,
+    base_fork, head_fork, page: int | None, per_page: int | None, request: Request,
 ):
     """The compare response, with every git read made in ``git_dir``.
 
-    The files' URLs point at the repository that holds the head commit: the
-    head fork when the head side is one, since its commits are not in the
-    base repository.
+    Each commit's and file's URLs point at the repository that holds it, since
+    a fork's commits are not in the base repository: ``commits`` and ``files``
+    at the head side's repository (the head fork when the head side is one),
+    and ``base_commit`` and ``merge_base_commit`` at the base side's.
     """
+    base_owner, base_repo = base_fork.full_name.split("/", 1) if base_fork is not None else (owner, repo)
+    head_owner, head_repo = head_fork.full_name.split("/", 1) if head_fork is not None else (owner, repo)
 
     merge_base = await get_merge_base(git_dir, base_sha, head_sha)
     if not merge_base:
@@ -332,10 +338,11 @@ async def _build_compare(
         status = "identical"
 
     verified = bool(getattr(request.state, "is_installation_token", False))
-    base_commit = (await _commit_objects(git_dir, owner, repo, [base_sha], verified))[0]
+    base_commit = (await _commit_objects(git_dir, base_owner, base_repo, [base_sha], verified))[0]
+    # The merge base is an ancestor of the base commit, so it is in the same repository.
     merge_base_commit = (
         base_commit if merge_base == base_sha
-        else (await _commit_objects(git_dir, owner, repo, [merge_base], verified))[0]
+        else (await _commit_objects(git_dir, base_owner, base_repo, [merge_base], verified))[0]
     )
 
     commit_shas = (
@@ -353,13 +360,12 @@ async def _build_compare(
         link = pagination_links(request, page or 1, size, len(commit_shas))
         commit_shas = commit_shas[start:start + size]
         first_page = (page or 1) == 1
-    commits = await _commit_objects(git_dir, owner, repo, commit_shas, verified)
+    commits = await _commit_objects(git_dir, head_owner, head_repo, commit_shas, verified)
 
     files = []
     if first_page:
-        file_owner, file_repo = head_fork.full_name.split("/", 1) if head_fork is not None else (owner, repo)
         files = _with_file_urls(
-            file_owner, file_repo, head_sha,
+            head_owner, head_repo, head_sha,
             await get_compare_files(git_dir, base_sha, head_sha),
         )
 
