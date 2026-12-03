@@ -12,11 +12,21 @@ services:
       - "${GITHUB_EMULATOR_SSH_PORT_HOST:-2222}:2222"
     volumes:
       - github_emulator_data:/data
+      # Caddy's data, so its local CA survives a recreated container.
+      - caddy_data:/root/.local/share/caddy
+      # Caddy's root certificate alone, for the actions-runner service.
+      - caddy_root_ca:/caddy-root-ca
+    networks:
+      default:
+        # The name Caddy's certificate carries, for the other services.
+        aliases:
+          - ghemu.local
     environment:
       - GITHUB_EMULATOR_DATA_DIR=/data
       - GITHUB_EMULATOR_DATABASE_URL=sqlite+aiosqlite:////data/github_emulator.db
       - GITHUB_EMULATOR_BASE_URL=https://ghemu.local
       - GITHUB_EMULATOR_HOSTNAME=ghemu.local
+      - CADDY_ROOT_CA_EXPORT=/caddy-root-ca/root.crt
       - GITHUB_EMULATOR_SECRET_KEY=change-me-in-production
       - GITHUB_EMULATOR_ADMIN_USERNAME=admin
       - GITHUB_EMULATOR_ADMIN_PASSWORD=admin
@@ -29,10 +39,28 @@ services:
     build:
       context: ./src/runners/emulator
       dockerfile: Dockerfile
+    volumes:
+      - caddy_root_ca:/caddy-root-ca:ro
+    # Add Caddy's root certificate, which the emulator exports to the
+    # caddy_root_ca volume, to the OS bundle before starting the runner. The
+    # runner verifies the emulator against that bundle (SSL_CERT_FILE), and
+    # so does git in its checkout steps.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        until [ -s /caddy-root-ca/root.crt ]; do
+          echo "Waiting for the emulator's root certificate ..."
+          sleep 2
+        done
+        cp /caddy-root-ca/root.crt /usr/local/share/ca-certificates/ghemu-caddy-root.crt
+        update-ca-certificates
+        exec python3 runner.py
     environment:
-      - GITHUB_EMULATOR_URL=http://github-emulator:8000
-      # Applies only if GITHUB_EMULATOR_URL is changed to an https:// URL.
-      - RUNNER_TLS_VERIFY=${RUNNER_TLS_VERIFY:-false}
+      - GITHUB_EMULATOR_URL=https://ghemu.local
+      - SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+      - RUNNER_TLS_VERIFY=${RUNNER_TLS_VERIFY:-true}
       - GITHUB_EMULATOR_TOKEN=${GITHUB_EMULATOR_RUNNER_TOKEN:-}
       - RUNNER_SCOPE=${RUNNER_SCOPE:-repository}
       - RUNNER_REPO=${RUNNER_REPO:-admin/test-repo}
@@ -63,3 +91,5 @@ services:
 
 volumes:
   github_emulator_data:
+  caddy_data:
+  caddy_root_ca:

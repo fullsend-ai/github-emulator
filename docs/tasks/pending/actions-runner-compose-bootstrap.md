@@ -10,7 +10,7 @@ guesswork.
 `docker-compose.yml` already contains an `actions-runner` service. It uses the
 custom Python runner in `src/runners/emulator/runner.py` and expects:
 
-- `GITHUB_EMULATOR_URL=http://github-emulator:8000`
+- `GITHUB_EMULATOR_URL=https://ghemu.local`
 - `GITHUB_EMULATOR_TOKEN=${GITHUB_EMULATOR_RUNNER_TOKEN:-}`
 - `RUNNER_REPO=${RUNNER_REPO:-admin/test-repo}`
 
@@ -65,3 +65,12 @@ Pending
   successful one-step job with that URL (Podman 5.8.3, docker-compose 2.33).
   `tests/test_compose_runner_urls.py` checks that each runner URL names the
   emulator and, over HTTPS, a Caddy site; it fails on the old URL.
+- [#42](https://github.com/fullsend-ai/github-emulator/issues/42): the
+  service now verifies the emulator's certificate. It uses
+  `https://ghemu.local`, a network alias of `github-emulator` that Caddy's
+  certificate names. `scripts/export-caddy-root-ca.sh` (run by supervisord)
+  copies Caddy's root certificate, without its key, to the shared
+  `caddy_root_ca` volume, and the runner's entrypoint adds it to the OS
+  bundle that `SSL_CERT_FILE` names. `caddy_data` keeps the CA across
+  container recreation. `tests/test_runner_tls_deployments.py` checks the
+  wiring statically; a live Compose run is still owed.

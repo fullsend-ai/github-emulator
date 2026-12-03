@@ -262,7 +262,8 @@ make vm-deploy
 | Target | Description |
 |---|---|
 | `vm-up` | Boot the server and client VMs |
-| `vm-deploy` | Sync, build, and start containers in the server VM |
+| `vm-deploy` | Sync, build, and start containers in the server VM, then run `vm-runner-ca` |
+| `vm-runner-ca` | Add the server's Caddy root CA to the runner VM's trust store, so its runner verifies `https://ghemu.local`. Run it again after `vm-start`, which creates a new CA |
 | `vm-sync` | Rsync the codebase into the server VM |
 | `vm-build` | Build the container image inside the server VM |
 | `vm-start` | Start containers inside the server VM |

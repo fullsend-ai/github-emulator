@@ -179,10 +179,12 @@ clean: down
 
 # Vagrant VM (Debian 12 + Docker, via libvirt/KVM)
 
-.PHONY: vm-net vm-up vm-sync vm-build vm-start vm-stop vm-logs vm-deploy vm-destroy vm-ssh vm-ip vm-test vm-git-test vm-gh vm-client-sync vm-client-ssh
+.PHONY: vm-net vm-up vm-sync vm-build vm-start vm-stop vm-logs vm-deploy vm-runner-ca vm-destroy vm-ssh vm-ip vm-test vm-git-test vm-gh vm-client-sync vm-client-ssh
 
 VM_IP := 192.168.123.10
 VM_PROJECT_DIR := /srv/github_emulator
+# vm-runner-ca writes it; the Vagrantfile's "ghemu-ca" runner step reads it.
+VM_RUNNER_CA := .vagrant/ghemu-root-ca.crt
 
 # (internal) ensure the libvirt network exists before booting
 vm-net:
@@ -230,8 +232,18 @@ vm-logs:
 	vagrant ssh server -c "cd $(VM_PROJECT_DIR) && docker compose logs -f"
 
 ## Sync, build, and start containers in server VM
-vm-deploy: vm-sync vm-build vm-start
+vm-deploy: vm-sync vm-build vm-start vm-runner-ca
 	@echo "Deploy complete. Service should be reachable at https://$(VM_IP)"
+
+## Trust the server's Caddy root CA in the runner VM (vm-start makes a new CA)
+vm-runner-ca:
+	@mkdir -p .vagrant
+	@vagrant ssh server --no-tty -c 'cd $(VM_PROJECT_DIR) && for i in $$(seq 30); do docker compose exec -T github-emulator cat /caddy-root-ca/root.crt 2>/dev/null && exit 0; sleep 2; done; exit 1' \
+		| tr -d '\r' > $(VM_RUNNER_CA).tmp
+	@grep -q 'BEGIN CERTIFICATE' $(VM_RUNNER_CA).tmp \
+		|| { rm -f $(VM_RUNNER_CA).tmp; echo "No root CA from the server VM. Is the emulator running (make vm-start)?" >&2; exit 1; }
+	@mv $(VM_RUNNER_CA).tmp $(VM_RUNNER_CA)
+	vagrant provision runner --provision-with ghemu-ca
 
 ## Destroy all VMs
 vm-destroy:

@@ -113,16 +113,17 @@ Vagrant.configure("2") do |config|
 
     runner.vm.provision "shell", env: {
       "RUNNER_TYPE" => ENV.fetch("RUNNER_TYPE", "custom"),
-      "GITHUB_EMULATOR_URL" => ENV.fetch("GITHUB_EMULATOR_URL", "https://192.168.123.10"),
+      # ghemu.local is the name the server's certificate carries; the
+      # provisioning below maps it to the server VM in /etc/hosts.
+      "GITHUB_EMULATOR_URL" => ENV.fetch("GITHUB_EMULATOR_URL", "https://ghemu.local"),
       "GITHUB_EMULATOR_TOKEN" => ENV.fetch("GITHUB_EMULATOR_TOKEN", ""),
       "RUNNER_REPO" => ENV.fetch("RUNNER_REPO", "admin/test-repo"),
       "RUNNER_NAME" => ENV.fetch("RUNNER_NAME", "vagrant-runner-1"),
       "RUNNER_LABELS" => ENV.fetch("RUNNER_LABELS", "self-hosted,linux,x64"),
-      # The default URL is an IP address, and the server's certificate names
-      # ghemu.local, so the Python runner cannot verify it. To verify, set
-      # GITHUB_EMULATOR_URL=https://ghemu.local and RUNNER_TLS_VERIFY=true,
-      # and add Caddy's root CA to the OS bundle (the unit's SSL_CERT_FILE).
-      "RUNNER_TLS_VERIFY" => ENV.fetch("RUNNER_TLS_VERIFY", "false"),
+      # The Python runner verifies the server's certificate against the OS
+      # bundle (the unit's SSL_CERT_FILE). The "ghemu-ca" step below adds
+      # the server's Caddy root CA to it.
+      "RUNNER_TLS_VERIFY" => ENV.fetch("RUNNER_TLS_VERIFY", "true"),
     }, inline: <<-SHELL
       set -eux
       export DEBIAN_FRONTEND=noninteractive
@@ -132,11 +133,6 @@ Vagrant.configure("2") do |config|
 
       # Point ghemu.local at the server VM
       echo "192.168.123.10 ghemu.local" >> /etc/hosts
-
-      # Trust the emulator's self-signed cert
-      echo | openssl s_client -connect 192.168.123.10:443 2>/dev/null \
-        | openssl x509 > /usr/local/share/ca-certificates/ghemu.crt || true
-      update-ca-certificates || true
 
       if [ "$RUNNER_TYPE" = "real" ]; then
         # Download and configure the real GitHub Actions runner
@@ -195,6 +191,29 @@ UNIT
       fi
 
       echo "Runner provisioning complete (type: $RUNNER_TYPE)."
+    SHELL
+
+    # Trust the server's Caddy root CA, so the runner can verify
+    # https://ghemu.local. Caddy creates the CA when the emulator starts on
+    # the server VM, after this VM is first provisioned, so `make vm-deploy`
+    # (or `make vm-runner-ca` on its own) copies root.crt from the server to
+    # .vagrant/ghemu-root-ca.crt and re-runs this step with
+    # `vagrant provision runner --provision-with ghemu-ca`.
+    ghemu_ca = File.expand_path(".vagrant/ghemu-root-ca.crt", File.dirname(__FILE__))
+    runner.vm.provision "ghemu-ca", type: "shell", env: {
+      "GHEMU_ROOT_CA_B64" => File.exist?(ghemu_ca) ? [File.read(ghemu_ca)].pack("m0") : "",
+    }, inline: <<-SHELL
+      set -eu
+      if [ -z "$GHEMU_ROOT_CA_B64" ]; then
+        echo "No server root CA yet. Run 'make vm-runner-ca' once the server is deployed."
+        exit 0
+      fi
+      echo "$GHEMU_ROOT_CA_B64" | base64 -d > /usr/local/share/ca-certificates/ghemu.crt
+      update-ca-certificates
+      # The runner reads the bundle when it starts.
+      if [ -f /etc/systemd/system/actions-runner.service ]; then
+        systemctl restart actions-runner
+      fi
     SHELL
 
   end
