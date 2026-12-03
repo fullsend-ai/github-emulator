@@ -287,3 +287,121 @@ def test_a_deferred_expression_sees_an_earlier_failure():
     assert runner._render_local_action(
         "${{ github.workspace != '' && success() }}", {}, {}, job_status="failure") == "false"
     assert runner._evaluate_step_if("failure() && job.status == 'failure'", {}, None, True) is True
+
+
+def _server_then_runner(expression: str, context: dict) -> tuple:
+    """The value Actions would give, rendered both ways: server-side alone, and
+    deferred beside a runner-only operand then finished on the emulator runner."""
+    server = render_expressions("${{ " + expression + " }}", context)
+    steps = build_steps_data(
+        [{"run": "echo ok", "env": {"V": "${{ github.workspace && " + expression + " }}"}}], {}, context,
+    )
+    deferred = steps[0]["env"]["V"]
+    assert "github.workspace" in deferred  # really left for the runner
+    return server, _emulator_runner()._render_local_action(deferred, {}, {})
+
+
+def test_string_functions_ignore_case_on_the_emulator_runner():
+    context = {**CONTEXT, "inputs": {"title": "Hello World"}}
+    for expression, expected in (
+        ("contains('ABC', 'a')", "true"),
+        ("startsWith('ABC', 'ab')", "true"),
+        ("endsWith('ABC', 'bc')", "true"),
+        ("contains(inputs.title, 'WORLD')", "true"),
+        ("startsWith(inputs.title, 'HELLO')", "true"),
+        ("endsWith(inputs.title, 'hello')", "false"),
+        ("contains('ABC', 'd')", "false"),
+    ):
+        assert _server_then_runner(expression, context) == (expected, expected), expression
+
+
+def test_array_membership_uses_loose_equality_on_the_emulator_runner():
+    context = {**CONTEXT, "inputs": {"items": [1, "Two", True, None]}}
+    for expression, expected in (
+        ("contains(inputs.items, '1')", "true"),  # 1 == '1'
+        ("contains(inputs.items, 'two')", "true"),  # case-insensitive
+        ("contains(inputs.items, 1)", "true"),
+        ("contains(inputs.items, true)", "true"),
+        ("contains(inputs.items, '')", "true"),  # null == ''
+        ("contains(inputs.items, 'true')", "false"),  # true is 1, 'true' is NaN
+        ("contains(inputs.items, 'three')", "false"),
+    ):
+        assert _server_then_runner(expression, context) == (expected, expected), expression
+
+
+def test_filter_accessors_on_a_value_the_runner_resolves():
+    import json
+
+    render = _emulator_runner()._render_local_action
+    outputs = {"list": {"json": '[{"name": "a"}, {"name": null}, {"other": 1}, {"name": "c"}]'}}
+    steps = build_steps_data(
+        [{"run": "echo ${{ github.workspace && join(fromJSON(steps.list.outputs.json).*.name, ',') }}",
+          "env": {
+              "BRACKET": "${{ github.workspace && toJSON(fromJSON(steps.list.outputs.json)[*].name) }}",
+              "HAS": "${{ github.workspace && contains(fromJSON(steps.list.outputs.json).*.name, 'C') }}",
+              "VALUES": "${{ steps.list.outputs.* }}",
+          }}],
+        {}, CONTEXT,
+    )
+    step = steps[0]
+    # Elements without the property are dropped; a present null is kept.
+    assert render(step["run"], {}, outputs) == "echo a,,c"
+    assert json.loads(render(step["env"]["BRACKET"], {}, outputs)) == ["a", None, "c"]
+    assert render(step["env"]["HAS"], {}, outputs) == "true"
+    # A bare filter path is left for the runner and read by its parser.
+    assert step["env"]["VALUES"] == "${{ steps.list.outputs.* }}"
+    assert json.loads(render(step["env"]["VALUES"], {}, outputs)) == [outputs["list"]["json"]]
+    # The server reads the same filter the same way.
+    context = {**CONTEXT, "inputs": {"json": outputs["list"]["json"]}}
+    assert render_expressions("${{ join(fromJSON(inputs.json).*.name, ',') }}", context) == "a,,c"
+
+
+def test_noncharacters_round_trip_through_a_deferred_expression():
+    # U+FDD0 and U+FDD1 once stood in for braces while encoding, and came
+    # back as braces; so did their escaped spelling as plain text.
+    fdd0, fdd1 = chr(0xFDD0), chr(0xFDD1)
+    for title in (
+        f"a{fdd0}b{fdd1}c", f"{{{fdd0}}}", "\\ufdd0 {x} \\ufdd1", f"}}}}{fdd1}${{{{ github.token }}}}",
+    ):
+        context = {**CONTEXT, "github": {**CONTEXT["github"], "event": {"issue": {"title": title}}}}
+        steps = build_steps_data(
+            [{"run": "echo ok", "env": {
+                "DEFERRED": "${{ github.workspace && github.event.issue.title }}",
+                "TEXT": "${{ github.event.issue.title }}",
+            }}], {}, context,
+        )
+        render = _emulator_runner()._render_local_action
+        for name in ("DEFERRED", "TEXT"):
+            rendered = render(steps[0]["env"][name], {}, {}, github_token="JOB-TOKEN-VALUE")
+            assert rendered == title, (title, name)
+
+
+def test_an_expression_in_a_step_uses_refuses_the_job_without_rendering_it():
+    import subprocess
+
+    from app.services.workflow_service import build_job_graph
+
+    context = {**CONTEXT, "github": {**CONTEXT["github"], "event": {"issue": {"title": "${{ github.token }}"}}}}
+    [job] = build_job_graph({"on": "push", "jobs": {"j": {"runs-on": "ubuntu-latest", "steps": [
+        {"run": "echo would-run"},
+        {"uses": "o/action@${{ github.event.issue.title }}"},
+        {"uses": "o/other@${{ github.token }}"},
+    ]}}})
+    [step] = build_steps_data(job["steps"], {}, context)
+    assert "uses" not in step and "would-run" not in step["run"]
+    assert "github." not in step["run"] and "o/action" not in step["run"]
+    assert "::error::uses: of step 2, 3 holds an expression" in step["run"]
+    rendered = _emulator_runner()._render_local_action(step["run"], {}, {}, github_token="JOB-TOKEN-VALUE")
+    result = subprocess.run(["bash", "-c", rendered], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "were NOT run" in result.stderr
+    assert "JOB-TOKEN-VALUE" not in result.stderr + result.stdout and "github." not in result.stderr
+
+
+def test_a_step_uses_without_an_expression_is_kept():
+    from app.services.workflow_service import build_job_graph
+
+    [job] = build_job_graph({"on": "push", "jobs": {"j": {"runs-on": "ubuntu-latest", "steps": [
+        {"uses": "actions/checkout@v4"},
+    ]}}})
+    assert job["steps"] == [{"uses": "actions/checkout@v4"}]

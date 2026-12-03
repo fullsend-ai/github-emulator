@@ -305,6 +305,14 @@ def _timeout_minutes(value: object) -> int | None:
     return None
 
 
+def _steps_with_expression_uses(steps: object) -> list[int]:
+    """The numbers of the steps whose ``uses:`` holds an expression."""
+    return [
+        number for number, step in enumerate(steps if isinstance(steps, list) else [], 1)
+        if isinstance(step, dict) and isinstance(step.get("uses"), str) and "${{" in step["uses"]
+    ]
+
+
 def build_job_graph(workflow_yaml: dict) -> list[dict]:
     """Parse jobs section into a dependency-ordered list."""
     jobs_config = workflow_yaml.get("jobs", {})
@@ -344,6 +352,17 @@ def build_job_graph(workflow_yaml: dict) -> list[dict]:
                 "Unsupported job keys",
                 f"{' and '.join(f'{k}:' for k in unsupported)} not supported by this "
                 "emulator's runners; the job's steps were NOT run",
+            )
+        elif expression_uses := _steps_with_expression_uses(steps):
+            # GitHub rejects a workflow with an expression in a step's uses:.
+            # Rendering one would put resolved data into an action reference,
+            # where a deferred value such as the job token could reach the
+            # runner or its log. The job is refused without rendering the
+            # reference or naming it.
+            steps = _refusal_steps(
+                "Expression in uses",
+                f"uses: of step {', '.join(str(n) for n in expression_uses)} holds an "
+                "expression, which GitHub does not allow; the job's steps were NOT run",
             )
 
         jobs.append({
