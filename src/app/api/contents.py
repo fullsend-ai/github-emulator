@@ -92,16 +92,39 @@ _RAW_MEDIA_TYPES = (
 _JSON_CONTENT_LIMIT = 1024 * 1024
 
 
+# Media ranges that ask for the JSON object, with how specific each is. A
+# wildcard is answered with JSON, GitHub's default; raw media types (more
+# specific still, see _raw_media_type) are only served when named.
+_JSON_MEDIA_RANGES = {
+    "*/*": 0,
+    "application/*": 1,
+    "application/json": 2,
+    "application/vnd.github+json": 2,
+    "application/vnd.github.v3+json": 2,
+}
+_RAW_SPECIFICITY = 3
+
+
 def _raw_media_type(request: Request) -> str | None:
     """The raw media type the Accept header asks for, if any.
 
-    A media range with ``q=0`` is one the client does not accept, so it is
-    not selected.
+    Of the media ranges that name a JSON or raw representation, the one with
+    the highest ``q`` wins; on a tie, the more specific one does (an exact
+    type over ``application/*`` over ``*/*``, and a raw type, which names one
+    representation of the file, over a JSON one). A range with ``q=0`` is
+    one the client does not accept, so it is never selected. Without a raw
+    winner the answer is the JSON object.
     """
+    best: tuple[float, int] | None = None
+    best_media: str | None = None
     for part in request.headers.get("accept", "").split(","):
         media, *params = part.split(";")
         media = media.strip().lower()
-        if media not in _RAW_MEDIA_TYPES:
+        if media in _RAW_MEDIA_TYPES:
+            specificity = _RAW_SPECIFICITY
+        elif media in _JSON_MEDIA_RANGES:
+            specificity = _JSON_MEDIA_RANGES[media]
+        else:
             continue
         q = 1.0
         for param in params:
@@ -111,9 +134,12 @@ def _raw_media_type(request: Request) -> str | None:
                     q = float(value.strip())
                 except ValueError:
                     q = 1.0
-        if q > 0:
-            return media
-    return None
+        if not q > 0:
+            continue
+        if best is None or (q, specificity) > best:
+            best = (q, specificity)
+            best_media = media if specificity == _RAW_SPECIFICITY else None
+    return best_media
 
 
 def _get_file_response(

@@ -188,8 +188,8 @@ def _fake_upstream(monkeypatch, response):
 
             return Streamed()
 
-    monkeypatch.setattr("app.api.raw_content.httpx.AsyncClient", FakeClient)
-    monkeypatch.setattr("app.api.raw_content.settings.RAW_CONTENT_UPSTREAM_ADDR", "185.199.108.133")
+    monkeypatch.setattr("app.services.raw_upstream_service.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("app.services.raw_upstream_service.settings.RAW_CONTENT_UPSTREAM_ADDR", "185.199.108.133")
     return seen
 
 
@@ -310,7 +310,7 @@ async def test_raw_host_upstream_body_over_the_cap_is_502(client, monkeypatch):
     _fake_upstream(monkeypatch, httpx.Response(200, content=b"x" * 11))
     raw = {"Host": "raw.githubusercontent.com"}
 
-    monkeypatch.setattr("app.api.raw_content.settings.RAW_CONTENT_UPSTREAM_MAX_BYTES", 10)
+    monkeypatch.setattr("app.services.raw_upstream_service.settings.RAW_CONTENT_UPSTREAM_MAX_BYTES", 10)
     over = await client.get("/NVIDIA/OpenShell/main/install.sh", headers=raw)
     assert over.status_code == 502
 
@@ -318,3 +318,25 @@ async def test_raw_host_upstream_body_over_the_cap_is_502(client, monkeypatch):
     at_cap = await client.get("/NVIDIA/OpenShell/main/install.sh", headers=raw)
     assert at_cap.status_code == 200
     assert at_cap.content == b"x" * 10
+
+
+@pytest.mark.asyncio
+async def test_raw_host_upstream_connection_failure_is_502(client, monkeypatch):
+    import httpx
+
+    class FailingClient:
+        def __init__(self, **_):
+            pass
+
+        async def __aenter__(self):
+            raise httpx.ConnectError("connection refused")
+
+        async def __aexit__(self, *_):
+            return False
+
+    monkeypatch.setattr("app.services.raw_upstream_service.httpx.AsyncClient", FailingClient)
+    monkeypatch.setattr("app.services.raw_upstream_service.settings.RAW_CONTENT_UPSTREAM_ADDR", "185.199.108.133")
+    raw = {"Host": "raw.githubusercontent.com"}
+
+    response = await client.get("/NVIDIA/OpenShell/main/install.sh", headers=raw)
+    assert response.status_code == 502

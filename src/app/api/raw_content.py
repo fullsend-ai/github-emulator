@@ -15,9 +15,6 @@ The response is deliberately plain bytes with ``text/plain``, like the real
 thing, rather than the contents API's JSON envelope.
 """
 
-import logging
-
-import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import func, select
 
@@ -25,51 +22,21 @@ from app.api.deps import CurrentUser, DbSession, get_repo_record_or_404
 from app.config import settings
 from app.git.bare_repo import read_object
 from app.models.repository import Repository
-from app.services import repository_access
+from app.services import raw_upstream_service, repository_access
 
 router = APIRouter(tags=["raw"])
-logger = logging.getLogger("github_emulator.raw")
-_UPSTREAM_HOST = "raw.githubusercontent.com"
 
 
 async def _from_upstream(path: str) -> Response:
-    """Fetch ``path`` from the real raw.githubusercontent.com.
-
-    ``path`` is percent-encoded, as the request carried it, and has no query
-    string. The name resolves to this emulator on this machine, so connect to
-    the address recorded before that, and present the real name for TLS (SNI
-    and certificate check against certifi's bundle) and in Host. Proxy and
-    certificate settings from the environment are not used (``trust_env``
-    off), so they cannot redirect the connection. No credentials are
-    forwarded. A redirect, or a body over ``RAW_CONTENT_UPSTREAM_MAX_BYTES``,
-    is answered with 502.
-    """
-    url = f"https://{settings.RAW_CONTENT_UPSTREAM_ADDR}{path}"
-    limit = settings.RAW_CONTENT_UPSTREAM_MAX_BYTES
+    """The real raw host's answer for ``path``; 502 when it cannot be passed on."""
     try:
-        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-            async with client.stream(
-                "GET", url, headers={"Host": _UPSTREAM_HOST},
-                extensions={"sni_hostname": _UPSTREAM_HOST},
-            ) as upstream:
-                logger.info("raw upstream %s -> %d", path, upstream.status_code)
-                if 300 <= upstream.status_code < 400:
-                    # Passing it on without following it would leave the
-                    # client with a Location on the real host, or none.
-                    raise HTTPException(status_code=502, detail="Bad Gateway")
-                body = bytearray()
-                async for chunk in upstream.aiter_bytes():
-                    body += chunk
-                    if len(body) > limit:
-                        logger.warning("raw upstream %s is over %d bytes", path, limit)
-                        raise HTTPException(status_code=502, detail="Bad Gateway")
-    except httpx.HTTPError as exc:
-        logger.warning("raw upstream fetch of %s failed: %s", path, exc)
+        fetched = await raw_upstream_service.fetch(path)
+    except raw_upstream_service.RawUpstreamError:
         raise HTTPException(status_code=502, detail="Bad Gateway") from None
     return Response(
-        content=bytes(body),
-        status_code=upstream.status_code,
-        media_type=upstream.headers.get("content-type", "text/plain; charset=utf-8"),
+        content=fetched.content,
+        status_code=fetched.status_code,
+        media_type=fetched.content_type if fetched.content_type is not None else "text/plain; charset=utf-8",
         headers={"X-Content-Type-Options": "nosniff"},
     )
 

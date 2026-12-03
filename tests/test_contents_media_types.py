@@ -112,6 +112,44 @@ async def test_a_raw_media_type_with_a_nonzero_q_is_selected(client, media_repo)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accept", [
+    # JSON with a higher q than raw, in either header order.
+    "application/vnd.github+json;q=1, application/vnd.github.raw;q=0.1",
+    "application/vnd.github.raw;q=0.1, application/vnd.github+json;q=1",
+    "application/json;q=0.9, application/vnd.github.raw;q=0.1",
+    "application/vnd.github.v3.raw;q=0.2, application/json",
+    # A wildcard with a higher q is answered with JSON.
+    "application/vnd.github.raw;q=0.5, */*",
+    "application/vnd.github.raw;q=0.5, application/*;q=0.8",
+    "*/*",
+])
+async def test_json_with_the_higher_q_is_selected_over_raw(client, media_repo, accept):
+    resp = await client.get(
+        f"{API}/repos/testuser/media/contents/config.yaml", headers={**media_repo, "Accept": accept})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/json"
+    assert base64.b64decode(resp.json()["content"]) == b"agents: main\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept, media", [
+    # Raw with the higher q, listed after JSON.
+    ("application/json;q=0.2, application/vnd.github.raw;q=0.8", "application/vnd.github.raw"),
+    ("application/vnd.github+json;q=0.5, application/vnd.github.raw+json", "application/vnd.github.raw+json"),
+    # On a tie, the more specific type wins.
+    ("*/*, application/vnd.github.raw", "application/vnd.github.raw"),
+    ("application/*;q=0.5, application/vnd.github.v3.raw;q=0.5", "application/vnd.github.v3.raw"),
+    ("application/vnd.github+json, application/vnd.github.raw", "application/vnd.github.raw"),
+])
+async def test_raw_with_the_higher_q_or_the_more_specific_type_is_selected(client, media_repo, accept, media):
+    resp = await client.get(
+        f"{API}/repos/testuser/media/contents/config.yaml", headers={**media_repo, "Accept": accept})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == media
+    assert resp.content == b"agents: main\n"
+
+
+@pytest.mark.asyncio
 async def test_a_file_over_1_mib_has_no_content_in_json(client, media_repo, monkeypatch):
     import app.api.contents as contents
 
