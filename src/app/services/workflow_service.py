@@ -4,6 +4,7 @@ import asyncio
 import copy
 import itertools
 import logging
+import math
 import os
 import re
 import uuid
@@ -276,18 +277,31 @@ def fail_refused_job(job: WorkflowJob, why: str) -> None:
         log.write(f"##[error]{why}\n")
 
 
+# The job token never outlives 24 hours, so a longer timeout is stored as 24 hours.
+_MAX_TIMEOUT_MINUTES = 24 * 60
+
+
 def _timeout_minutes(value: object) -> int | None:
     """A job's ``timeout-minutes`` as a positive whole number, or None.
 
     None stands for GitHub's default (360). An expression or any other value
-    that is not a positive number is not evaluated here and gets the default.
+    that is not a usable positive number is not evaluated here and gets the
+    default. A value above 24 hours is capped at 24 hours.
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, str) and value.strip().isdigit():
-        value = int(value.strip())
-    if isinstance(value, (int, float)) and value > 0:
-        return max(1, int(value))
+    try:
+        if isinstance(value, str):
+            text = value.strip()
+            if not (text.isascii() and text.isdigit()):
+                return None
+            value = int(text)
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, (int, float)) and value > 0:
+            return min(max(1, int(value)), _MAX_TIMEOUT_MINUTES)
+    except (ValueError, OverflowError):
+        return None
     return None
 
 

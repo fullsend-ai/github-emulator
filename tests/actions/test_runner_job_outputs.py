@@ -232,6 +232,32 @@ def test_job_token_lifetime(timeout_minutes, seconds):
     assert job_token_lifetime(SimpleNamespace(timeout_minutes=timeout_minutes)) == seconds
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (30, 30),
+        ("45", 45),
+        (0.5, 1),
+        (2000, 24 * 60),
+        (2**63, 24 * 60),
+        ("9" * 30, 24 * 60),
+        (float("inf"), None),
+        (float("nan"), None),
+        ("٢", None),  # an Arabic-Indic digit is not an ASCII number
+        ("9" * 5000, None),  # beyond Python's integer-string conversion limit
+        (0, None),
+        (-5, None),
+        (True, None),
+        (None, None),
+        ("${{ inputs.timeout }}", None),
+    ],
+)
+def test_timeout_minutes_is_total(value, expected):
+    from app.services.workflow_service import _timeout_minutes
+
+    assert _timeout_minutes(value) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("job_timeout", "stored", "seconds"),
