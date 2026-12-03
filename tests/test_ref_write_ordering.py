@@ -215,6 +215,51 @@ async def test_push_activity_is_replayed_after_a_transient_lock(client, test_tok
 
 
 @pytest.mark.asyncio
+async def test_a_lock_met_scheduling_webhooks_is_replayed(client, test_token, db_session, monkeypatch):
+    """The webhook query autoflushes the pull request's new head and meets a
+    lock: the session is left failed, so the error must reach the replay
+    (swallowed, the next query raises PendingRollbackError and the
+    synchronize activity is dropped)."""
+    from sqlalchemy.engine import Engine
+
+    from app.services import workflow_service
+
+    name, head = await _repo(client, test_token, "replay-webhook-lock")
+    h = auth_headers(test_token)
+    main = (await client.get(f"{API}/repos/testuser/{name}/branches/main")).json()["commit"]["sha"]
+    url, _first, _number = await _open_pull_request(client, test_token, name, main)
+    sha = (await client.get(f"{url}/contents/t.txt?ref=topic", headers=h)).json()["sha"]
+
+    state = {"fail": 1}
+
+    def lock_on_head_update(conn, cursor, statement, *_):
+        if state["fail"] > 0 and statement.lstrip().upper().startswith("UPDATE PULL_REQUESTS"):
+            state["fail"] -= 1
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
+
+    delivered = []
+    real_schedule = workflow_service.schedule_webhooks
+
+    async def schedule(db, repo_id, org_id, event_name, payload):
+        await real_schedule(db, repo_id, org_id, event_name, payload)
+        delivered.append(event_name)
+
+    monkeypatch.setattr(workflow_service, "schedule_webhooks", schedule)
+    monkeypatch.setattr("app.services.api_push.settings.SQLITE_WRITE_RETRY_DELAY_MS", 0)
+    event.listen(Engine, "before_cursor_execute", lock_on_head_update)
+    try:
+        body = {"message": "u", "content": base64.b64encode(b"u\n").decode(), "branch": "topic", "sha": sha}
+        resp = await client.put(f"{url}/contents/t.txt", json=body, headers=h)
+    finally:
+        event.remove(Engine, "before_cursor_execute", lock_on_head_update)
+    assert resp.status_code == 200, resp.text
+    assert state["fail"] == 0  # the lock was met
+    assert await _pull_head(db_session) == resp.json()["commit"]["sha"]
+    assert delivered.count("push") == 1
+    assert delivered.count("pull_request_target") == 1
+
+
+@pytest.mark.asyncio
 async def test_a_failure_other_than_a_lock_moves_the_branch_back(client, test_token, db_session, monkeypatch):
     """The record fails before it commits (here the repository is gone from
     the database): the branch goes back, and the error is raised."""

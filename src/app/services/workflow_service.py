@@ -2160,7 +2160,16 @@ async def dispatch_event(
         try:
             await schedule_webhooks(db, repository.id, repository.organization_id, event, payload)
             _mark_step_done(("webhooks", *step))
-        except Exception:
+        except Exception as exc:
+            from app.database_retry import is_sqlite_database_locked
+
+            # A lock met here (the query autoflushes pending writes, such as
+            # a pull request head) leaves the session failed. In a push being
+            # replayed, let it reach the caller, whose rollback and replay
+            # handle it; swallowed, the next query raises PendingRollbackError
+            # and the activity is dropped.
+            if _push_steps_done.get() is not None and is_sqlite_database_locked(exc):
+                raise
             logger.exception("Scheduling %s webhooks for %s failed", event, repository.full_name)
     if not repository.disk_path or not actor:
         return []
