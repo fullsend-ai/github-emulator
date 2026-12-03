@@ -155,6 +155,7 @@ Actions visibility and runner evaluation.
 - `docs/bugs/fixed/raw-githubusercontent-requests-are-not-served.md`
 - `docs/bugs/fixed/contents-reads-run-several-git-processes.md`
 - `docs/bugs/fixed/contents-ignore-the-raw-media-type-and-the-1-mib-limit.md`
+- `docs/bugs/fixed/contents-raw-media-type-ignores-accept-quality.md`
 - `docs/bugs/fixed/upload-artifact-v4-has-no-results-service.md`
 - `docs/bugs/fixed/two-runners-claim-the-same-job.md`
 - `docs/bugs/fixed/upstream-runner-keeps-running-a-cancelled-job.md`
