@@ -36,8 +36,11 @@ stores in each job and uploads the captured logs.
      RUNNER_REPO=admin/test-repo
    ```
 
-2. Start the runner and check its log. It reaches the emulator over plain
-   HTTP at `http://github-emulator:8000`:
+2. Start the runner and check its log. It reaches the emulator at
+   `https://ghemu.local`, a network alias of the emulator service, and
+   verifies Caddy's certificate. The emulator copies Caddy's root certificate
+   to the `caddy_root_ca` volume, and the runner adds it to its OS trust
+   bundle before it starts:
 
    ```console
    $ docker compose up -d actions-runner
@@ -118,7 +121,7 @@ Not run for this guide: it builds the upstream runner image.
 
 The project roadmap prefers real `actions/runner` compatibility for maximum
 fidelity. An opt-in Compose profile builds the upstream `actions/runner`
-binary. Like the Python runner, it reaches the emulator at `http://github-emulator:8000`.
+binary. It reaches the emulator over plain HTTP at `http://github-emulator:8000`.
 
 1. Create the runner token and default repository:
 
@@ -170,7 +173,7 @@ the others in your shell, or add them to `.env` after the last
 | `RUNNER_SCOPE` | `repository` (`site` for a site-wide runner) | Python runner |
 | `RUNNER_NAME` | `docker-runner-1` | Python runner |
 | `RUNNER_LABELS` | `self-hosted,linux` | Python runner |
-| `RUNNER_TLS_VERIFY` | `false` | Python runner |
+| `RUNNER_TLS_VERIFY` | `true`; `false` skips verifying the emulator's certificate | Python runner |
 | `ACTIONS_RUNNER_VERSION` | `2.317.0` | real runner image build |
 | `ACTIONS_REAL_RUNNER_CONTAINER_NAME` | `ghemu-actions-real-runner-test` | real runner |
 

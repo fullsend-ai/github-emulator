@@ -28,6 +28,11 @@ trust.
   carries: `docker-compose.yml` (`https://github-emulator`) and the
   `Vagrantfile` runner (`https://192.168.123.10`). Each overrides from the
   environment.
+- Follow-up ([#42](https://github.com/fullsend-ai/github-emulator/issues/42)):
+  both shipped runners now verify. They use `https://ghemu.local` and trust
+  Caddy's root CA: Compose shares it through the `caddy_root_ca` volume, and
+  the Vagrant runner gets it from the `ghemu-ca` provisioning step that
+  `make vm-runner-ca` runs.
 - A failed log upload is logged instead of being silently dropped.
 - Tests: `tests/actions/test_runner_tls_verify.py` (default on, the three
   off spellings, other values keep it on). The default-on test fails on the
