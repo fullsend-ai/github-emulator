@@ -1201,25 +1201,30 @@ async def _restore_hold(runner: Runner, last_message_id: str, db) -> None:
     the cancellation never reached the runner.
 
     The held job is the runner's newest job still in progress or cancelled.
-    Failing that, it is the job the runner's last message names (its job
-    message id is the job id; a cancellation's id is offset), when that job
-    no longer exists.
+    Unless that job is in progress, the job the runner's last message names
+    (its job message id is the job id; a cancellation's id is offset) takes
+    its place when that job no longer exists: a completed job keeps its
+    cancelled conclusion, so the newest cancelled job may be an older one.
     """
     if runner.id in _holding:
         return
     await db.refresh(runner, attribute_names=["busy", "status"])
     if not (runner.busy or runner.status == "busy"):
         return
-    job_id = (await db.execute(
-        select(WorkflowJob.id)
+    candidate = (await db.execute(
+        select(WorkflowJob.id, WorkflowJob.status)
         .where(
             WorkflowJob.runner_id == runner.id,
             or_(WorkflowJob.status == "in_progress", WorkflowJob.conclusion == "cancelled"),
         )
         .order_by(WorkflowJob.started_at.desc(), WorkflowJob.id.desc())
         .limit(1)
-    )).scalar_one_or_none()
-    if job_id is None and last_message_id.isdigit():
+    )).first()
+    job_id = candidate.id if candidate is not None else None
+    # A completed job keeps its runner_id and cancelled conclusion, so a
+    # cancelled candidate may be an older job than the one the runner holds:
+    # the message the runner last named outranks it when that job is gone.
+    if (candidate is None or candidate.status != "in_progress") and last_message_id.isdigit():
         named = int(last_message_id)
         if named >= _CANCELLATION_MESSAGE_BASE:
             named -= _CANCELLATION_MESSAGE_BASE

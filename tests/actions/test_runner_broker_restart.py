@@ -131,3 +131,33 @@ async def test_after_a_restart_an_idle_runner_naming_a_deleted_job_holds_nothing
     assert (await _poll(client, headers, session_id, job_id, "Online")).status_code == 204
     assert runner_id not in dt._holding
     assert not await _runner_busy(db_session, runner_id)
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_deleted_job_is_not_masked_by_an_older_cancelled_one(
+    client, db_session, test_user, test_token
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=2)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    # A shared runner finishes a cancelled job, then is handed another one.
+    older = await _take_job(client, headers, session_id)
+    await _cancel(db_session, older)
+    cancelled = await _poll(client, headers, session_id, older, "Online")
+    assert cancelled.json()["messageType"] == "JobCancellation"
+    assert (await _ack(client, headers, session_id, cancelled.json()["messageId"])).status_code == 200
+    handed = await _poll(client, headers, session_id, cancelled.json()["messageId"], "Online")
+    assert handed.json()["messageType"] == "PipelineAgentJobRequest"
+    newer = int(json.loads(handed.json()["body"])["requestId"])
+    assert (await _ack(client, headers, session_id, newer)).status_code == 200
+    assert newer != older
+    _restart()
+    # Its repository is deleted; the older job keeps its runner and conclusion.
+    await db_session.execute(delete(WorkflowJob).where(WorkflowJob.id == newer))
+    await db_session.commit()
+
+    for status in ("Online", "Busy"):
+        resp = await _poll(client, headers, session_id, newer, status)
+        assert resp.status_code == 200
+        assert resp.json()["messageType"] == "JobCancellation"
+        assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", newer)
+    assert dt._holding[runner_id] == (newer, dt._workflow_guid("job", newer))
