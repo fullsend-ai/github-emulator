@@ -1,6 +1,8 @@
 """Workflow detection, trigger evaluation, and run lifecycle management."""
 
 import asyncio
+import contextlib
+import contextvars
 import copy
 import itertools
 import logging
@@ -24,6 +26,40 @@ from app.models.repository import Repository
 from app.models.user import User
 
 logger = logging.getLogger("github_emulator.workflows")
+
+# The steps of one push already done, for a caller that replays its push
+# processing after a database lock (``replayable_push``); None otherwise.
+_push_steps_done: contextvars.ContextVar[set | None] = contextvars.ContextVar("push_steps_done", default=None)
+
+
+@contextlib.contextmanager
+def replayable_push():
+    """Remember, across replays of one push's processing, what is done.
+
+    ``process_push_event`` sends webhooks, commits runs and moves pull
+    request heads in several steps, so a database lock can fail it after
+    some have committed. In this block each step done is remembered, and a
+    replay skips it: no webhook is sent twice, no run is created twice, and
+    a pull request head an earlier attempt committed still raises its
+    synchronize activity.
+    """
+    token = _push_steps_done.set(set())
+    try:
+        yield
+    finally:
+        _push_steps_done.reset(token)
+
+
+def _step_done(key: tuple) -> bool:
+    done = _push_steps_done.get()
+    return done is not None and key in done
+
+
+def _mark_step_done(key: tuple) -> None:
+    done = _push_steps_done.get()
+    if done is not None:
+        done.add(key)
+
 
 @dataclass(frozen=True)
 class EventEnvelope:
@@ -2117,10 +2153,13 @@ async def dispatch_event(
     (``app.services.pull_request_runs``). That second dispatch passes
     ``_pull_request_side`` and sends no webhooks: the activity has one.
     """
+    # One activity of a push being replayed (replayable_push).
+    step = (repository.id, event, action, ref, (payload.get("pull_request") or {}).get("number"))
     # Webhooks receive every activity, whether or not Actions can run for it.
-    if not _pull_request_side:
+    if not _pull_request_side and not _step_done(("webhooks", *step)):
         try:
             await schedule_webhooks(db, repository.id, repository.organization_id, event, payload)
+            _mark_step_done(("webhooks", *step))
         except Exception:
             logger.exception("Scheduling %s webhooks for %s failed", event, repository.full_name)
     if not repository.disk_path or not actor:
@@ -2154,7 +2193,9 @@ async def dispatch_event(
     # workflow files and the reusable workflows a match calls are read, and the
     # triggers evaluated, before the inventory sync and the run inserts below.
     # (A caller that already wrote in this transaction holds the lock anyway.)
-    workflows_yaml = await detect_workflows(repository.disk_path, ref_spec)
+    # A replay whose earlier attempt committed this activity's runs matches none.
+    runs_step = ("runs", *step)
+    workflows_yaml = [] if _step_done(runs_step) else await detect_workflows(repository.disk_path, ref_spec)
     triggered = []
     for workflow_yaml in workflows_yaml:
         if not evaluate_trigger(workflow_yaml, envelope.event_name, envelope.payload):
@@ -2218,6 +2259,7 @@ async def dispatch_event(
 
     if runs:
         await db.commit()
+        _mark_step_done(runs_step)
         logger.info(
             "Dispatched %s/%s to %d workflow(s) for %s",
             event,
@@ -2303,10 +2345,13 @@ async def process_push_event(
         if created:
             ref_event["master_branch"] = repository.default_branch or "main"
             ref_event["description"] = repository.description
-        await schedule_webhooks(
-            db, repository.id, repository.organization_id,
-            "create" if created else "delete", ref_event,
-        )
+        ref_step = ("webhooks", repository.id, "create" if created else "delete", head_branch)
+        if not _step_done(ref_step):
+            await schedule_webhooks(
+                db, repository.id, repository.organization_id,
+                "create" if created else "delete", ref_event,
+            )
+            _mark_step_done(ref_step)
     runs = await dispatch_event(
         db, repository, user, "push", "", payload,
         ref=head_branch, sha=head_sha,
@@ -2343,10 +2388,12 @@ async def process_push_event(
         # request existed. A pull request opened after this push was received
         # but before it was processed already records the pushed commit as
         # its head, and dispatching for it ran a second review of one pull
-        # request (2026-09-27, runs 1604 and 1609).
-        if pr.head_sha == head_sha:
+        # request (2026-09-27, runs 1604 and 1609). A replay still raises
+        # it for a head an earlier attempt of this push moved and committed.
+        if pr.head_sha == head_sha and not _step_done(("head", pr.id)):
             continue
         pr.head_sha = head_sha
+        _mark_step_done(("head", pr.id))
         # ``base_sha`` is the base commit recorded when the pull request was
         # opened. GitHub runs pull_request_target against the base branch as it
         # is *now*, which is the whole point of the event: it runs the base
@@ -2394,9 +2441,10 @@ async def _synchronize_fork_pull_requests(
         issue = pr.issue
         synced = await sync_head_ref(base_repository, fork, branch, issue.number)
         new_head = synced or head_sha
-        if pr.head_sha == new_head:
+        if pr.head_sha == new_head and not _step_done(("head", pr.id)):
             continue
         pr.head_sha = new_head
+        _mark_step_done(("head", pr.id))
         pr.last_push_by_id = user.id
         # Recorded now: dispatch_event commits only when it starts a run, and
         # a git push's caller may not commit after this.

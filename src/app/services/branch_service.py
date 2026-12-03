@@ -3,9 +3,11 @@
 Callers commit these updates together with their repository metadata.
 """
 
+import contextlib
+import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database_retry import commit_with_sqlite_retry
@@ -14,6 +16,8 @@ from app.middleware.error_handler import RetryableDatabaseError
 from app.models.branch import Branch
 from app.models.repository import Repository
 from app.services.git_service import full_ref, move_ref_back, ref_sha
+
+logger = logging.getLogger("github_emulator.database")
 
 
 async def record_branch(
@@ -78,6 +82,43 @@ async def commit_if_ref_unmoved(
     return staged
 
 
+async def _commit_or_move_back(
+    db: AsyncSession, disk_path: str, ref: str, before: str | None, after: str, commit,
+) -> None:
+    """Run ``commit``, the record of a ref already moved on disk; on a failure
+    before the record is committed, put the ref back.
+
+    A lock that persists (RetryableDatabaseError) has been rolled back
+    already. Any other failure (the repository deleted meanwhile, a database
+    error other than a lock) is rolled back here. Either way the ref goes
+    back to ``before``, only while it is still at ``after``, and the error is
+    raised. A failure after the commit succeeded leaves the ref where it is:
+    it is recorded.
+    """
+    committed = False
+
+    def on_commit(_session) -> None:
+        nonlocal committed
+        committed = True
+
+    event.listen(db.sync_session, "after_commit", on_commit)
+    try:
+        await commit()
+    except RetryableDatabaseError:
+        await move_ref_back(disk_path, full_ref(ref), before, after)
+        raise
+    except Exception:
+        if committed:
+            raise
+        logger.warning("Recording %s at %s failed; moving it back", ref, after, exc_info=True)
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        await move_ref_back(disk_path, full_ref(ref), before, after)
+        raise
+    finally:
+        event.remove(db.sync_session, "after_commit", on_commit)
+
+
 async def record_moved_branch(
     db: AsyncSession,
     repository: Repository,
@@ -95,9 +136,10 @@ async def record_moved_branch(
     wrote it twice or met a conflict. So: end the read transaction, write in
     a fresh one through ``commit_if_ref_unmoved`` (which also keeps an older
     sha from being recorded over a newer one), replaying it on a lock, and if
-    the lock persists put the branch back where it was before the 503. That
-    is only done while the branch is still at ``after``: if another writer
-    has already moved it past ``after``, the commit stays.
+    the lock persists, or the record fails otherwise before it is committed,
+    put the branch back where it was before the error. That is only done
+    while the branch is still at ``after``: if another writer has already
+    moved it past ``after``, the commit stays.
 
     ``refresh`` lists other loaded objects the caller reads afterwards; a
     rollback expires them, so they are reloaded on replay. Returns the
@@ -117,14 +159,10 @@ async def record_moved_branch(
         await record_branch(db, current, branch, after)
         current.pushed_at = datetime.now(timezone.utc)
 
-    try:
-        await commit_if_ref_unmoved(
-            db, repository_id=repository_id, disk_path=disk_path, ref=branch, after=after,
-            stage=stage, label=f"record {branch}", refresh=reload,
-        )
-    except RetryableDatabaseError:
-        await move_ref_back(disk_path, full_ref(branch), before, after)
-        raise
+    await _commit_or_move_back(db, disk_path, branch, before, after, lambda: commit_if_ref_unmoved(
+        db, repository_id=repository_id, disk_path=disk_path, ref=branch, after=after,
+        stage=stage, label=f"record {branch}", refresh=reload,
+    ))
     return current
 
 
@@ -145,18 +183,15 @@ async def replay_ref_record(
     ``after``. ``stage`` makes the database changes without committing;
     ``commit_if_ref_unmoved`` commits them, never over a newer value, and on
     a lock rolls back, reloads ``refresh`` and stages again. If the lock
-    persists, the ref is put back (only while still at ``after``) before the
-    503, so the client's retry finds the repository as it was.
+    persists, or the record fails otherwise before it is committed, the ref
+    is put back (only while still at ``after``) before the error, so the
+    client's retry finds the repository as it was.
     """
     async def reload() -> None:
         for obj in refresh:
             await db.refresh(obj)
 
-    try:
-        await commit_if_ref_unmoved(
-            db, repository_id=repository_id, disk_path=disk_path, ref=ref, after=after,
-            stage=stage, label=f"record {ref}", refresh=reload,
-        )
-    except RetryableDatabaseError:
-        await move_ref_back(disk_path, full_ref(ref), before, after)
-        raise
+    await _commit_or_move_back(db, disk_path, ref, before, after, lambda: commit_if_ref_unmoved(
+        db, repository_id=repository_id, disk_path=disk_path, ref=ref, after=after,
+        stage=stage, label=f"record {ref}", refresh=reload,
+    ))

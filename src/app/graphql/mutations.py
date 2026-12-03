@@ -1770,6 +1770,12 @@ class Mutation:
                 f"{current_user.login} does not have the correct permissions to execute `UpdateRefs`",
             )
 
+        from app.services.repository_lock import hold_repository_lock
+
+        # One ref write to this repository at a time, until the response is
+        # sent: the pull request heads below must not go back over a newer
+        # head another writer records meanwhile.
+        await hold_repository_lock(repo.id)
         try:
             planned = await ref_update_service.plan(repo.disk_path, input.ref_updates)
             branches = {
