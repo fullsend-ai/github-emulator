@@ -13,7 +13,7 @@ import re
 import time
 import types
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -456,3 +456,121 @@ async def test_two_finalizes_racing_for_one_name_store_one_artifact(
     assert (await _download(client, headers, ids, "shared")).content == winner
     blobs = os.listdir(os.path.join(settings.DATA_DIR, "artifact-blobs"))
     assert sorted(blobs) == sorted([first.json()["artifact_id"], first.json()["artifact_id"] + ".json"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["evil\r\nX-Injected: 1", "evil\nname", "evil\rname"])
+async def test_a_name_with_control_characters_is_refused(
+    client, uses_workflow, test_token, name  # noqa: F811
+):
+    body, headers, ids = await _job(client, test_token)
+    create = await _twirp(client, "CreateArtifact", headers, {**ids, "name": name, "version": 7})
+    assert create.status_code == 400, create.text
+    assert create.json()["code"] == "invalid_argument"
+    finalize = await _twirp(client, "FinalizeArtifact", headers, {
+        **ids, "name": name, "size": "1", "hash": "sha256:" + "0" * 64,
+    })
+    assert finalize.status_code == 400, finalize.text
+    assert finalize.json()["code"] == "invalid_argument"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime_type", [
+    "text/plain\r\nX-Injected: 1", "text/plain\n", "text/\rplain", "not a media type", "text/",
+])
+async def test_a_bad_mime_type_is_refused(
+    client, uses_workflow, test_token, mime_type  # noqa: F811
+):
+    body, headers, ids = await _job(client, test_token)
+    create = await _twirp(client, "CreateArtifact", headers, {
+        **ids, "name": "report.txt", "version": 7, "mime_type": mime_type,
+    })
+    assert create.status_code == 400, create.text
+    assert create.json()["code"] == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_a_mime_type_with_parameters_is_accepted(
+    client, uses_workflow, test_token  # noqa: F811
+):
+    body, headers, ids = await _job(client, test_token)
+    mime_type = 'text/plain; charset="utf-8"'
+    finalize = await _upload(client, headers, ids, "notes.txt", b"notes", blocks=1, mime_type=mime_type)
+    assert finalize.status_code == 200, finalize.text
+    download = await _download(client, headers, ids, "notes.txt")
+    assert download.headers["content-type"] == mime_type
+
+
+@pytest.mark.asyncio
+async def test_finalize_refuses_a_pending_upload_with_a_bad_mime_type(
+    client, uses_workflow, test_token  # noqa: F811
+):
+    body, headers, ids = await _job(client, test_token)
+    resp = await _twirp(client, "CreateArtifact", headers, {
+        **ids, "name": "report.txt", "version": 7, "mime_type": "text/plain",
+    })
+    upload = _path(resp.json()["signed_upload_url"])
+    assert (await client.put(upload, content=b"text")).status_code == 201
+    meta_path = os.path.join(_upload_dir(upload), "meta.json")
+    with open(meta_path) as handle:
+        meta = json.load(handle)
+    meta["content_type"] = "text/plain\r\nX-Injected: 1"
+    with open(meta_path, "w") as handle:
+        json.dump(meta, handle)
+    finalize = await _twirp(client, "FinalizeArtifact", headers, {
+        **ids, "name": "report.txt", "size": "4",
+        "hash": f"sha256:{hashlib.sha256(b'text').hexdigest()}",
+    })
+    assert finalize.status_code == 400, finalize.text
+    assert finalize.json()["code"] == "invalid_argument"
+
+
+@pytest.mark.parametrize("file_name", [
+    "evil\r\nX-Injected: 1.txt", 'quote".txt', "back\\slash?.txt", "r\u00e9sum\u00e9 \u2603.txt", "a/b;c.txt",
+])
+def test_the_content_disposition_is_header_safe(file_name):
+    header = actions_results._disposition(file_name)
+    # Printable ASCII only: no CR, LF or other control character can end the
+    # header, and nothing outside ASCII reaches the wire.
+    assert all(" " <= c <= "~" for c in header), header
+    match = re.fullmatch(r'attachment; filename="([^"\\]*)"; filename\*=UTF-8\'\'([^\s;"]+)', header)
+    assert match, header
+    assert len(match.group(1)) == len(file_name)
+    # filename* carries the exact name.
+    assert unquote(match.group(2)) == file_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("id_filter", ["abc", "12abc", "1.5", "-1", "\u00b2"])
+async def test_list_artifacts_refuses_a_malformed_id_filter(
+    client, uses_workflow, test_token, id_filter  # noqa: F811
+):
+    body, headers, ids = await _job(client, test_token)
+    listed = await _twirp(client, "ListArtifacts", headers, {**ids, "id_filter": id_filter})
+    assert listed.status_code == 400, listed.text
+    assert listed.json()["code"] == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_list_artifacts_filters_by_id(client, uses_workflow, test_token):  # noqa: F811
+    body, headers, ids = await _job(client, test_token)
+    finalize = await _upload(client, headers, ids, "by-id", _zip({"a": b"1"}))
+    artifact_id = finalize.json()["artifact_id"]
+    listed = await _twirp(client, "ListArtifacts", headers, {**ids, "id_filter": artifact_id})
+    assert listed.status_code == 200, listed.text
+    assert [a["database_id"] for a in listed.json()["artifacts"]] == [artifact_id]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_error_answers_a_twirp_internal_error(
+    client, uses_workflow, test_token, monkeypatch  # noqa: F811
+):
+    body, headers, ids = await _job(client, test_token)
+
+    async def broken(body, job, run, request, db):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setitem(actions_results._METHODS, "ListArtifacts", broken)
+    resp = await _twirp(client, "ListArtifacts", headers, ids)
+    assert resp.status_code == 500
+    assert resp.json() == {"code": "internal", "msg": "internal error"}

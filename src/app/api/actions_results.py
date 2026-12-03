@@ -28,11 +28,13 @@ import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
 import time
+import unicodedata
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
@@ -46,6 +48,8 @@ from app.models.artifact import WorkflowArtifact
 from app.schemas.user import _fmt_dt
 from app.services import artifact_storage
 from app.services.job_token_service import validate_job_token
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["actions-results"])
 
@@ -66,6 +70,7 @@ class TwirpError(Exception):
         "invalid_argument": 400,
         "failed_precondition": 412,
         "resource_exhausted": 429,
+        "internal": 500,
     }
 
     def __init__(self, code: str, msg: str):
@@ -155,6 +160,34 @@ async def _artifact_named(db, run_id: int, name: str) -> WorkflowArtifact | None
     )).scalars().first()
 
 
+def _has_control(value: str) -> bool:
+    return any(unicodedata.category(c) == "Cc" for c in value)
+
+
+def _artifact_name(body: dict) -> str:
+    """The request's artifact name, which may not carry control characters."""
+    name = str(body.get("name", ""))
+    if _has_control(name):
+        raise TwirpError("invalid_argument", "name may not contain control characters")
+    return name.strip()
+
+
+# A media type as RFC 9110 defines it: type "/" subtype, then parameters whose
+# values are tokens or quoted strings.
+_HTTP_TCHARS = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_MEDIA_TYPE = re.compile(
+    rf'{_HTTP_TCHARS}/{_HTTP_TCHARS}(?:[ ]*;[ ]*{_HTTP_TCHARS}=(?:{_HTTP_TCHARS}|"(?:[ !#-\[\]-~]|\\[ -~])*"))*'
+)
+
+
+def _check_mime_type(content_type: str) -> None:
+    """Refuse a content type that could not go into a Content-Type header as is."""
+    if _has_control(content_type):
+        raise TwirpError("invalid_argument", "mime_type may not contain control characters")
+    if not _MEDIA_TYPE.fullmatch(content_type):
+        raise TwirpError("invalid_argument", f"mime_type {content_type!r} is not a media type")
+
+
 def _string_value(body: dict, key: str) -> str:
     """A google.protobuf.StringValue in proto JSON is the bare string."""
     value = body.get(key)
@@ -180,10 +213,14 @@ async def artifact_service(method: str, request: Request, db: DbSession):
         return JSONResponse(await handler(body, job, run, request, db))
     except TwirpError as exc:
         return exc.response()
+    except Exception:
+        # A Twirp client reads the error from the body; a bare 500 has none.
+        logger.exception("results service %s failed", method)
+        return TwirpError("internal", "internal error").response()
 
 
 async def _create_artifact(body, job, run, request, db) -> dict:
-    name = str(body.get("name", "")).strip()
+    name = _artifact_name(body)
     if not name:
         raise TwirpError("invalid_argument", "name is required")
     if await _artifact_named(db, run.id, name) is not None:
@@ -193,6 +230,8 @@ async def _create_artifact(body, job, run, request, db) -> dict:
     # artifact is named after its one file, so `report.zip` sent as is is a
     # file, not an archive. Clients without the field always send a zip.
     content_type = _string_value(body, "mime_type")
+    if content_type:
+        _check_mime_type(content_type)
     archived = not content_type or (
         content_type.lower() == "application/zip" and not name.lower().endswith(".zip")
     )
@@ -225,7 +264,7 @@ def _sha256_of(path: str) -> str:
 
 
 async def _finalize_artifact(body, job, run, request, db) -> dict:
-    name = str(body.get("name", "")).strip()
+    name = _artifact_name(body)
     expected = _string_value(body, "hash")
     expected_sha = expected[7:] if expected.startswith("sha256:") else ""
     existing = await _artifact_named(db, run.id, name)
@@ -244,6 +283,8 @@ async def _finalize_artifact(body, job, run, request, db) -> dict:
         raise TwirpError("failed_precondition", f"nothing was uploaded for {name}")
     with open(os.path.join(directory, "meta.json")) as handle:
         meta = json.load(handle)
+    content_type = meta.get("content_type") or "application/zip"
+    _check_mime_type(content_type)
     sha256 = _sha256_of(blob)
     if expected_sha and sha256 != expected_sha:
         raise TwirpError("invalid_argument", "uploaded content does not match the hash")
@@ -251,7 +292,7 @@ async def _finalize_artifact(body, job, run, request, db) -> dict:
     try:
         artifact = await artifact_storage.store_blob_artifact(
             db, run_id=run.id, repo_id=run.repo_id, job_id=job.id, name=name, source=blob,
-            archived=archived, content_type=meta.get("content_type") or "application/zip",
+            archived=archived, content_type=content_type,
             file_name=f"{name}.zip" if archived else name, sha256=sha256,
         )
     except artifact_storage.ArtifactPathError as exc:
@@ -275,6 +316,8 @@ async def _list_artifacts(body, job, run, request, db) -> dict:
         query = query.where(WorkflowArtifact.name == name)
     artifact_id = _string_value(body, "id_filter")
     if artifact_id:
+        if not (artifact_id.isascii() and artifact_id.isdigit()):
+            raise TwirpError("invalid_argument", "id_filter must be an artifact id")
         query = query.where(WorkflowArtifact.id == int(artifact_id))
     artifacts = (await db.execute(query)).scalars().all()
     return {"artifacts": [
@@ -467,5 +510,6 @@ async def blob_download(artifact_id: int, db: DbSession, sig: str = Query(""), e
 
 
 def _disposition(file_name: str) -> str:
-    ascii_name = file_name.encode("ascii", "replace").decode().replace('"', "_").replace("?", "_")
-    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(file_name)}"
+    """An attachment header: a printable-ASCII ``filename`` and the exact name in ``filename*``."""
+    ascii_name = "".join(c if " " <= c <= "~" and c not in '"\\?' else "_" for c in file_name)
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(file_name, safe='')}"
