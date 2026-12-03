@@ -16,7 +16,6 @@ from app.services.workflow_service import (
     build_job_graph,
 )
 
-
 CALLED = {
     "on": {
         "workflow_call": {
