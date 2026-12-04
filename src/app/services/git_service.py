@@ -230,10 +230,17 @@ async def move_ref_back(disk_path: str, ref: str, before: Optional[str], after: 
     the ref since, so the change stays) is logged with git's message.
     """
     args = ["update-ref", ref, before, after] if before else ["update-ref", "-d", ref, after]
-    proc = await asyncio.create_subprocess_exec(
-        "git", *args, cwd=disk_path,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", *args, cwd=disk_path,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        # The repository is gone from disk (deleted meanwhile): nothing to put back.
+        logging.getLogger("github_emulator.database").warning(
+            "Could not move %s back from %s to %s: %s", ref, after, before or "(deleted)", exc,
+        )
+        return False
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
         logging.getLogger("github_emulator.database").warning(

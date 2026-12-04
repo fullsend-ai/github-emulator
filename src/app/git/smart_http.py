@@ -30,6 +30,7 @@ from app.models.branch import Branch
 from app.models.repository import Repository
 from app.models.user import User
 from app.services.cross_repo_pulls import same_repository_head
+from app.services.repository_lock import repository_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -297,7 +298,18 @@ async def _recover_after_failed_step(
 
 
 async def _post_receive_pack_tasks(repo_id: int, user_id: int | None) -> None:
-    """Run expensive post-push side effects outside the Git HTTP response path."""
+    """Run expensive post-push side effects outside the Git HTTP response path.
+
+    Under the repository's write lock, as API ref writes are: while an API
+    write raises its push, this push must not record a newer head that the
+    API write then writes over with its older one.
+    """
+    async with repository_write_lock(repo_id):
+        await _record_receive_pack(repo_id, user_id)
+
+
+async def _record_receive_pack(repo_id: int, user_id: int | None) -> None:
+    """Record the branches a push moved, raise its push and move its pull requests' heads."""
     from sqlalchemy import select
 
     from app.database import async_session
