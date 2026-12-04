@@ -16,7 +16,6 @@ from app.services.workflow_service import (
     build_job_graph,
 )
 
-
 CALLED = {
     "on": {
         "workflow_call": {
@@ -415,3 +414,50 @@ async def test_a_secret_passed_as_an_input_follows_the_callers_mapping(monkeypat
     )
     job = result["jobs"]["outer / agent"]
     assert _promoted(job, "GOT", {"TOP": "top-value"}) == "top-value"
+
+
+@pytest.mark.asyncio
+async def test_an_input_in_a_called_step_uses_still_refuses_the_job(monkeypatch):
+    """Materialization substitutes inputs into step uses: before the job graph
+    is built, so the expression check must see the steps as written."""
+    db = _fake_db_and_detect(monkeypatch, {
+        "jobs": {
+            "agent": {
+                "runs-on": "ubuntu-latest",
+                "steps": [
+                    {"run": "echo would-run"},
+                    {"uses": "actions/checkout@${{ inputs.ref }}"},
+                ],
+            }
+        }
+    })
+    materialized = await workflow_service.materialize_reusable_workflows(
+        {"jobs": {"stage": {
+            "uses": "org/config/.github/workflows/called.yml@main",
+            "with": {"ref": "v4"},
+        }}},
+        "caller.git",
+        "main",
+        db,
+    )
+    [job] = build_job_graph(materialized)
+    [step] = job["steps"]
+    assert "::error::uses: of step 2 holds an expression" in step["run"]
+    assert "actions/checkout" not in step["run"] and "v4" not in step["run"]
+
+
+@pytest.mark.asyncio
+async def test_an_input_in_a_top_level_step_uses_still_refuses_the_job():
+    materialized = await workflow_service.materialize_reusable_workflows(
+        {"jobs": {"build": {
+            "runs-on": "ubuntu-latest",
+            "steps": [{"uses": "actions/checkout@${{ inputs.ref }}"}],
+        }}},
+        "caller.git",
+        "main",
+        inputs={"ref": "v4"},
+    )
+    [job] = build_job_graph(materialized)
+    [step] = job["steps"]
+    assert "::error::uses: of step 1 holds an expression" in step["run"]
+    assert "actions/checkout" not in step["run"]

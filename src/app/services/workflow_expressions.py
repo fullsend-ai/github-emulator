@@ -674,18 +674,13 @@ def _as_literal(value: object) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-# Stand-ins for braces inside JSON strings while the JSON is encoded.
-_OPEN, _CLOSE = "\ufdd0", "\ufdd1"
+# A string in encoded JSON. Its escapes (``\"``, ``\\``, ``\uXXXX`` ...)
+# never hold a brace, so every brace inside one is the string's own.
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 
-def _hide_braces(value: object) -> object:
-    if isinstance(value, str):
-        return value.replace("{", _OPEN).replace("}", _CLOSE)
-    if isinstance(value, dict):
-        return {_hide_braces(str(k)): _hide_braces(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_hide_braces(item) for item in value]
-    return value
+def _escape_string_braces(match: "re.Match[str]") -> str:
+    return match.group(0).replace("{", "\\u007b").replace("}", "\\u007d")
 
 
 def _json_literal(value: object) -> str:
@@ -695,9 +690,10 @@ def _json_literal(value: object) -> str:
     The text never holds ``${{`` or ``}}``, so data bound into an expression
     cannot end it early: a brace inside a string is a ``\\u007b`` or
     ``\\u007d`` escape, and two structural closing braces get a space.
+    Braces are escaped in the encoded strings themselves, so no character of
+    the value stands in for one.
     """
-    text = json.dumps(_hide_braces(value), separators=(",", ":"))
-    text = text.replace("\\ufdd0", "\\u007b").replace("\\ufdd1", "\\u007d")
+    text = _JSON_STRING_RE.sub(_escape_string_braces, json.dumps(value, separators=(",", ":")))
     while "}}" in text:
         text = text.replace("}}", "} }")
     return "fromJSON('" + text.replace("'", "''") + "')"

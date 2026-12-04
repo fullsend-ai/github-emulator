@@ -341,6 +341,22 @@ def _timeout_minutes(value: object) -> int | None:
     return None
 
 
+def _steps_with_expression_uses(steps: object) -> list[int]:
+    """The numbers of the steps whose ``uses:`` holds an expression."""
+    return [
+        number for number, step in enumerate(steps if isinstance(steps, list) else [], 1)
+        if isinstance(step, dict) and isinstance(step.get("uses"), str) and "${{" in step["uses"]
+    ]
+
+
+def _marked_expression_uses(config: dict) -> list[int]:
+    """The step numbers materialization marked as holding an expression in uses:."""
+    marked = config.get("_expression_uses")
+    if not isinstance(marked, list):
+        return []
+    return [n for n in marked if isinstance(n, int) and not isinstance(n, bool)]
+
+
 def build_job_graph(workflow_yaml: dict) -> list[dict]:
     """Parse jobs section into a dependency-ordered list."""
     jobs_config = workflow_yaml.get("jobs", {})
@@ -380,6 +396,21 @@ def build_job_graph(workflow_yaml: dict) -> list[dict]:
                 "Unsupported job keys",
                 f"{' and '.join(f'{k}:' for k in unsupported)} not supported by this "
                 "emulator's runners; the job's steps were NOT run",
+            )
+        elif expression_uses := (
+            _marked_expression_uses(config) or _steps_with_expression_uses(steps)
+        ):
+            # GitHub rejects a workflow with an expression in a step's uses:.
+            # Rendering one would put resolved data into an action reference,
+            # where a deferred value such as the job token could reach the
+            # runner or its log. The job is refused without rendering the
+            # reference or naming it. Reusable-workflow materialization has
+            # already substituted inputs into the steps by now, so it records
+            # the steps it found holding an expression first (``_expression_uses``).
+            steps = _refusal_steps(
+                "Expression in uses",
+                f"uses: of step {', '.join(str(n) for n in expression_uses)} holds an "
+                "expression, which GitHub does not allow; the job's steps were NOT run",
             )
 
         jobs.append({
@@ -870,7 +901,14 @@ async def _materialize_reusable_jobs(
     caller_needs: dict[str, list] = {}
     for key, config in jobs.items():
         if not isinstance(config, dict) or not config.get("uses"):
-            expanded[key] = _render_reusable_call_context(config, inputs, secrets)
+            rendered = _render_reusable_call_context(config, inputs, secrets)
+            # Check the steps as written: substituting an input into a uses:
+            # would otherwise hide the expression from build_job_graph.
+            if isinstance(config, dict) and isinstance(rendered, dict):
+                expression_uses = _steps_with_expression_uses(config.get("steps"))
+                if expression_uses:
+                    rendered["_expression_uses"] = expression_uses
+            expanded[key] = rendered
             continue
 
         uses = str(config["uses"])

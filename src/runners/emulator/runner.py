@@ -541,9 +541,12 @@ class _StepIfParser:
     """Evaluate the small Actions expression subset needed by the runner."""
 
     _TOKEN_RE = re.compile(
-        r"(?P<space>\s+)|(?P<op>\|\||&&|==|!=|<=|>=|[!(),<>\[\].])|"
+        r"(?P<space>\s+)|(?P<op>\|\||&&|==|!=|<=|>=|[!(),<>\[\].*])|"
         r"(?P<string>'(?:''|[^'])*'|\"(?:\\.|[^\"])*\")|"
-        r"(?P<number>\d+(?:\.\d+)?)|(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)"
+        r"(?P<number>\d+(?:\.\d+)?)|"
+        # A dotted name never ends in a dot, so ``include.*.agent`` leaves the
+        # ``.`` and ``*`` of its object filter as tokens of their own.
+        r"(?P<name>[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)"
     )
 
     def __init__(self, expression: str, context: dict, failed: bool = False):
@@ -671,27 +674,32 @@ class _StepIfParser:
         return self._parse_accessors(_lookup_context_path(self.context, token))
 
     def _parse_accessors(self, value):
-        """``.name`` and ``[index]`` after a value, e.g. ``fromJSON(x).ok``.
-        A missing property is null, as in Actions."""
+        """``.name``, ``[index]`` and object filters (``.*``, ``[*]``) after a
+        value, e.g. ``fromJSON(x).ok`` or ``fromJSON(x).include.*.agent``.
+        A missing property is null, as in Actions; after a filter, an accessor
+        applies to each element, as on the server."""
         while True:
             if self._peek("."):
                 self._take(".")
+                if self._peek("*"):
+                    self._take("*")
+                    value = _object_filter(value)
+                    continue
                 kind, name = self._take()
                 if kind != "name":
                     raise ValueError("expected a property name")
                 for part in name.split("."):
-                    value = value.get(part) if isinstance(value, dict) else None
+                    value = _access(value, part)
             elif self._peek("["):
                 self._take("[")
+                if self._peek("*"):
+                    self._take("*")
+                    self._take("]")
+                    value = _object_filter(value)
+                    continue
                 key = self._parse_or()
                 self._take("]")
-                if isinstance(value, list) and isinstance(key, (int, float)) and not isinstance(key, bool):
-                    index = int(key)
-                    value = value[index] if 0 <= index < len(value) else None
-                elif isinstance(value, dict):
-                    value = value.get(str(key))
-                else:
-                    value = None
+                value = _access(value, key, by_index=True)
             else:
                 return value
 
@@ -711,10 +719,12 @@ class _StepIfParser:
             return _hash_files([str(a) for a in arguments])
         if name == "format" and arguments:
             return _format_expression(arguments[0], arguments[1:])
+        # startsWith, endsWith and contains compare strings case-insensitively,
+        # as Actions and the server do.
         if name == "startsWith" and len(arguments) == 2:
-            return str(arguments[0] or "").startswith(str(arguments[1] or ""))
+            return _expression_string(arguments[0]).lower().startswith(_expression_string(arguments[1]).lower())
         if name == "endsWith" and len(arguments) == 2:
-            return str(arguments[0] or "").endswith(str(arguments[1] or ""))
+            return _expression_string(arguments[0]).lower().endswith(_expression_string(arguments[1]).lower())
         if name == "join" and len(arguments) in (1, 2):
             items = arguments[0]
             separator = "," if len(arguments) == 1 else _expression_string(arguments[1])
@@ -730,8 +740,57 @@ class _StepIfParser:
             return json.dumps(arguments[0], indent=2)
         if name == "contains" and len(arguments) == 2:
             haystack, needle = arguments
-            return needle in haystack if isinstance(haystack, (list, dict, str)) else False
+            # An array contains an item equal to the needle by Actions' ==
+            # (so 1 matches '1'); an object contains nothing; anything else
+            # is a string containing a substring.
+            if isinstance(haystack, list):
+                return any(_loose_equal(item, needle) for item in haystack)
+            if isinstance(haystack, dict):
+                return False
+            return _expression_string(needle).lower() in _expression_string(haystack).lower()
         raise ValueError(f"unsupported function {name}")
+
+
+class _Filtered(list):
+    """The result of an object filter, to which later accessors apply
+    element-wise."""
+
+
+_ABSENT = object()
+
+
+def _accessed(value, key, by_index: bool):
+    """One property or index access, ``_ABSENT`` when nothing is there."""
+    if isinstance(value, dict):
+        return value.get(str(key), _ABSENT)
+    if by_index and isinstance(value, list) and isinstance(key, (int, float)) and not isinstance(key, bool):
+        index = int(key)
+        return value[index] if 0 <= index < len(value) else _ABSENT
+    return _ABSENT
+
+
+def _access(value, key, by_index: bool = False):
+    """A property or index of a value; null when absent. Applied to a filter's
+    result, it reads each element and keeps those that have it (even null)."""
+    if isinstance(value, _Filtered):
+        return _Filtered(
+            item for item in (_accessed(element, key, by_index) for element in value)
+            if item is not _ABSENT
+        )
+    item = _accessed(value, key, by_index)
+    return None if item is _ABSENT else item
+
+
+def _object_filter(value) -> _Filtered:
+    """The elements an object filter selects: an array's items or an object's
+    values, taken from each element once already filtered."""
+    out = _Filtered()
+    for element in (value if isinstance(value, _Filtered) else [value]):
+        if isinstance(element, list):
+            out.extend(element)
+        elif isinstance(element, dict):
+            out.extend(element.values())
+    return out
 
 
 def _expression_string(value) -> str:
@@ -920,8 +979,9 @@ def _evaluate_step_if(
 
 
 # An expression needs the real parser once it contains an operator, a string
-# literal, or a call. A plain dotted path keeps the cheaper lookup below.
-_NEEDS_PARSER_RE = re.compile(r"\|\||&&|[=!<>]|\(|'|\"")
+# literal, a call, an index or an object filter. A plain dotted path keeps the
+# cheaper lookup below.
+_NEEDS_PARSER_RE = re.compile(r"\|\||&&|[=!<>]|\(|'|\"|\[|\*")
 
 
 def _render_local_action(
