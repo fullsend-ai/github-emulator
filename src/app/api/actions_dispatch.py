@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 
 from app.api.actions_runners import normalise_runner_os
 from app.api.deps import AuthUser, DbSession, get_repo_or_404
@@ -514,13 +514,23 @@ async def poll_for_site_wide_jobs(
     )
 
 
-async def _claim_queued_job(db, job: WorkflowJob, runner: Runner) -> bool:
-    """Assign a queued *job* to *runner*, unless another runner got it first.
+async def _claim_queued_job(db, job: WorkflowJob, runner: Runner) -> bool | None:
+    """Assign a queued *job* to *runner*, unless another poll got it first.
 
     Concurrent polls in separate sessions can all read the same job as
     queued. The assignment is a conditional UPDATE, so only the poll whose
-    write still finds the job queued owns it; the runner is marked busy only
-    then. A poll that loses returns False and moves on to the next candidate.
+    write still finds the job queued owns it. A poll that loses returns
+    False and moves on to the next candidate.
+
+    The runner is reserved in the same transaction, by a second conditional
+    UPDATE: it is marked busy only if it holds no other job in progress.
+    Two polls from one runner (a retried poll, or polls reaching two server
+    workers) could otherwise each claim a different job, and the broker's
+    lock is per process. SQLite runs the transaction under its write lock,
+    so the second poll's reservation sees the job the first one claimed.
+    When the reservation fails the claim is given back in the same
+    transaction, the job stays queued, and the result is None: the runner
+    can take no job now.
     """
     claimed = await db.execute(
         update(WorkflowJob)
@@ -539,9 +549,37 @@ async def _claim_queued_job(db, job: WorkflowJob, runner: Runner) -> bool:
         await db.commit()
         return False
 
-    runner.busy = True
-    runner.status = "busy"
+    reserved = await db.execute(
+        update(Runner)
+        .where(
+            Runner.id == runner.id,
+            ~exists().where(
+                WorkflowJob.runner_id == runner.id,
+                WorkflowJob.status == "in_progress",
+                WorkflowJob.id != job.id,
+            ),
+        )
+        .values(busy=True, status="busy")
+        .execution_options(synchronize_session=False)
+    )
+    if reserved.rowcount != 1:
+        # Give the claim back before the transaction ends, so no other
+        # request ever sees the job assigned to a runner that cannot run it.
+        await db.execute(
+            update(WorkflowJob)
+            .where(
+                WorkflowJob.id == job.id,
+                WorkflowJob.status == "in_progress",
+                WorkflowJob.runner_id == runner.id,
+            )
+            .values(status="queued", runner_id=None, runner_name=None, started_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        return None
+
     await db.commit()
+    await db.refresh(runner, attribute_names=["busy", "status"])
     await db.refresh(job)
     return True
 
@@ -582,7 +620,13 @@ async def _poll_for_jobs(
                 if str(label).strip()
             }
             if job_labels.issubset(runner_labels):
-                if not await _claim_queued_job(db, job, runner):
+                claimed = await _claim_queued_job(db, job, runner)
+                if claimed is None:
+                    # The runner holds another job in progress. Keep
+                    # long-polling rather than answer at once: the runner
+                    # polls again as soon as it gets an empty answer.
+                    break
+                if not claimed:
                     continue
 
                 run_result = await db.execute(

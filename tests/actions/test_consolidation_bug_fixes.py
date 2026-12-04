@@ -16,7 +16,7 @@ import pytest
 from jose import jwt
 from sqlalchemy import select
 
-from app.models.actions import Runner, Workflow, WorkflowJob, WorkflowRun
+from app.models.actions import Runner, WorkflowJob, WorkflowRun
 from app.models.issue import Issue
 from app.models.pull_request import PullRequest
 from app.models.repository import Repository
@@ -106,10 +106,12 @@ async def test_a_pull_request_already_at_the_pushed_head_is_not_synchronized(
         workflow="name: s\non:\n  pull_request_target:\n    types: [synchronize]\njobs:\n  j:\n    runs-on: [self-hosted]\n    steps:\n      - run: true\n",
     )
     issue = Issue(repo_id=repository.id, number=901, title="pr", body="", user_id=test_user.id, state="open")
-    db_session.add(issue); await db_session.flush()
+    db_session.add(issue)
+    await db_session.flush()
     pr = PullRequest(issue_id=issue.id, repo_id=repository.id, head_ref="main",
                      head_sha="c" * 40, base_ref="main", base_sha="d" * 40, merged=False)
-    db_session.add(pr); await db_session.commit()
+    db_session.add(pr)
+    await db_session.commit()
 
     # The pull request already records the pushed commit: opened after the push.
     await process_push_event(db_session, repository, test_user, ref_name="main", after_sha="c" * 40)
@@ -154,17 +156,18 @@ async def test_rerun_rebuilds_jobs_so_dependents_can_dispatch(
 
     # Serve and complete the first job; the second must become queued. The
     # original run's first job is still queued too and is older, so drain it.
-    runner = await _register(client, repository.full_name, test_token)
-    claimed_ids = []
-    for _ in range(2):
+    # A runner runs one job at a time, so each job goes to its own runner.
+    claimed_by = {}
+    for name in ("fix-runner-1", "fix-runner-2"):
+        runner = await _register(client, repository.full_name, test_token, name=name)
         claimed = await _claim(client, repository.full_name, runner["token"])
         assert claimed.status_code == 200
-        claimed_ids.append(claimed.json()["job_id"])
-    assert by_key["first"].id in claimed_ids
+        claimed_by[claimed.json()["job_id"]] = runner
+    assert by_key["first"].id in claimed_by
     done = await client.post(
         f"{API}/repos/{repository.full_name}/actions/runner/jobs/{by_key['first'].id}/complete",
         json={"conclusion": "success", "steps": [], "step_outputs": {}},
-        headers={"Authorization": f"Bearer {runner['token']}"},
+        headers={"Authorization": f"Bearer {claimed_by[by_key['first'].id]['token']}"},
     )
     assert done.status_code == 200, done.text
     await db_session.refresh(by_key["second"])
