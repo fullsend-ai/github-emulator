@@ -37,7 +37,9 @@ as it does without a restart. The decision to keep the broker state in
 memory, in one process, is
 [ADR-0005](../../decisions/ADR-0005-runner-broker-state-in-one-process.md).
 
-Tests: `tests/actions/test_runner_broker_restart.py`.
+Tests: `tests/actions/test_runner_broker_restart.py` and
+`tests/test_database_migrations.py`
+(`test_runner_held_job_id_column_is_added_to_an_existing_database`).
 
 - After a restart, an `Online` poll keeps the cancellation of a handed-out
   job, and frees the runner once it is acknowledged.

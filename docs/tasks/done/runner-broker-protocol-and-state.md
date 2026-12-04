@@ -36,8 +36,10 @@ state's limits explicit (#72).
 ## Verification
 
 - `uv run pytest tests/actions/test_runner_broker_restart.py`:
-  - 4 of 5 failed before the fix;
-  - all 5 pass after it.
+  - the original 4 of 5 failed before the fix;
+  - all pass after it (8 test functions, 10 cases with the
+    Online/Busy parametrization, grown with the masking and held-job-id
+    regression tests added with migration 0023).
 - `uv run pytest tests/actions/test_runner_protocol_upstream_contract.py`:
   5 passed.
 - Runner broker suites: `tests/actions/test_runner_*.py` and
