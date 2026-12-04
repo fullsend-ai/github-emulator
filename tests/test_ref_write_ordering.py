@@ -341,7 +341,8 @@ async def test_aliased_update_refs_on_two_repositories_do_not_deadlock(client, t
     """Two requests update the same two repositories in opposite orders: each
     field's lock is released before the next field, so neither request holds
     one repository's lock while waiting for the other's."""
-    from tests.test_update_refs_graphql import _head, _repo as _graphql_repo
+    from tests.test_update_refs_graphql import _head
+    from tests.test_update_refs_graphql import _repo as _graphql_repo
 
     node_a, head_a = await _graphql_repo(client, test_token, "order-deadlock-a")
     node_b, head_b = await _graphql_repo(client, test_token, "order-deadlock-b")
