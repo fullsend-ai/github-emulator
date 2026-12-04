@@ -43,7 +43,8 @@ Two alternatives were raised in #72:
   unsupported.
 - **Rebuild after a restart.** The state stays in memory. A busy runner's
   hold is rebuilt on its first poll after a restart: from its newest job in
-  progress or cancelled, else from a deleted job its `lastMessageId` names.
+  progress or cancelled, unless a deleted, newer job its `lastMessageId`
+  names takes its place.
   Its cancellation is therefore still sent.
 - **Acknowledgements are not rebuilt.** A runner may get a cancellation
   once more after a restart, and ignores it if it no longer runs that job.

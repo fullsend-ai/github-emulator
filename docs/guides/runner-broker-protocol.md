@@ -123,11 +123,15 @@ A restart empties the maps while the runners keep running their jobs. On the
 next poll from a runner that the database records as busy, the broker
 rebuilds the runner's hold:
 
-- **From the database.** The held job is the runner's newest job that is
-  still in progress or was cancelled.
-- **From `lastMessageId`.** If there is no such job, the held job is the
-  one the runner's last message names, when that job no longer exists
-  (its repository was deleted).
+- **From the database.** The candidate is the runner's newest job that is
+  still in progress or was cancelled. A finished job keeps its runner and
+  its cancelled conclusion, so this may be an older job than the one the
+  runner holds.
+- **From `lastMessageId`.** This is read whether or not there is a database
+  candidate. The held job is the one the runner's last message names when
+  that job no longer exists (its repository was deleted) and is newer than
+  the candidate, or when there is no candidate. Job ids only grow, so a
+  deleted job named by the runner outranks an older cancelled one.
 
 The runner then still gets the cancellation of the job it holds. The
 acknowledgements are not rebuilt: after a restart a runner may get a

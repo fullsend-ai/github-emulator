@@ -161,3 +161,30 @@ async def test_after_a_restart_a_deleted_job_is_not_masked_by_an_older_cancelled
         assert resp.json()["messageType"] == "JobCancellation"
         assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", newer)
     assert dt._holding[runner_id] == (newer, dt._workflow_guid("job", newer))
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_deleted_job_older_than_the_cancelled_one_does_not_replace_it(
+    client, db_session, test_user, test_token
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=2)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    older = await _take_job(client, headers, session_id)
+    await _cancel(db_session, older)
+    cancelled = await _poll(client, headers, session_id, older, "Online")
+    assert (await _ack(client, headers, session_id, cancelled.json()["messageId"])).status_code == 200
+    handed = await _poll(client, headers, session_id, cancelled.json()["messageId"], "Online")
+    newer = int(json.loads(handed.json()["body"])["requestId"])
+    assert (await _ack(client, headers, session_id, newer)).status_code == 200
+    _restart()
+    # The older job is gone and the job the runner holds is cancelled: the
+    # database names the newer job, and the stale message names a lower id.
+    await db_session.execute(delete(WorkflowJob).where(WorkflowJob.id == older))
+    await db_session.commit()
+    await _cancel(db_session, newer)
+
+    resp = await _poll(client, headers, session_id, older, "Busy")
+    assert resp.status_code == 200
+    assert resp.json()["messageType"] == "JobCancellation"
+    assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", newer)
+    assert dt._holding[runner_id] == (newer, dt._workflow_guid("job", newer))

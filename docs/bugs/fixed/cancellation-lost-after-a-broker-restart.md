@@ -25,8 +25,10 @@ hold (`_restore_hold`), before the poll settles the runner or looks for a
 cancellation:
 
 - the runner's newest job still in progress or cancelled;
-- else the job the runner's `lastMessageId` names, if that job no longer
-  exists.
+- replaced by the job the runner's `lastMessageId` names, if that job no
+  longer exists and is newer than the one above (or there is none): a
+  finished job keeps its runner and cancelled conclusion, so the first
+  may be older than the job the runner holds.
 
 The hold then keeps the runner busy until it acknowledges the cancellation,
 as it does without a restart. The decision to keep the broker state in
@@ -42,3 +44,6 @@ Tests: `tests/actions/test_runner_broker_restart.py`.
 - After a restart, a runner still running its job stays busy and holds it.
 - After a restart, an idle runner whose last message names a deleted job
   holds nothing.
+- After a restart, a deleted job the runner's last message names takes the
+  place of an older cancelled job the database finds, to an `Online` or a
+  `Busy` poll; a deleted job older than the database's candidate does not.

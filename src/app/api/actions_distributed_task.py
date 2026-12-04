@@ -1205,10 +1205,10 @@ async def _restore_hold(runner: Runner, last_message_id: str, db) -> None:
     the cancellation never reached the runner.
 
     The held job is the runner's newest job still in progress or cancelled.
-    Unless that job is in progress, the job the runner's last message names
-    (its job message id is the job id; a cancellation's id is offset) takes
-    its place when that job no longer exists: a completed job keeps its
-    cancelled conclusion, so the newest cancelled job may be an older one.
+    The job the runner's last message names (its job message id is the job
+    id; a cancellation's id is offset) takes its place when that job no
+    longer exists and is newer: a completed job keeps its cancelled
+    conclusion, so the newest cancelled job may be an older one.
     """
     if runner.id in _holding:
         return
@@ -1225,14 +1225,15 @@ async def _restore_hold(runner: Runner, last_message_id: str, db) -> None:
         .limit(1)
     )).first()
     job_id = candidate.id if candidate is not None else None
-    # A completed job keeps its runner_id and cancelled conclusion, so a
-    # cancelled candidate may be an older job than the one the runner holds:
-    # the message the runner last named outranks it when that job is gone.
-    if (candidate is None or candidate.status != "in_progress") and last_message_id.isdigit():
+    # A completed job keeps its runner_id and cancelled conclusion, so the
+    # database candidate may be an older job than the one the runner holds. The
+    # job the runner's last message names is read whatever the candidate is, and
+    # outranks it when that job is gone and newer (job ids only grow).
+    if last_message_id.isdigit():
         named = int(last_message_id)
         if named >= _CANCELLATION_MESSAGE_BASE:
             named -= _CANCELLATION_MESSAGE_BASE
-        if named > 0 and (await db.execute(
+        if (job_id is None or named > job_id) and named > 0 and (await db.execute(
             select(WorkflowJob.id).where(WorkflowJob.id == named)
         )).scalar_one_or_none() is None:
             job_id = named
