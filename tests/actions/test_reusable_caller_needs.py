@@ -883,3 +883,38 @@ async def test_a_failed_job_in_the_call_is_seen_further_down(
     assert rows["middle"].conclusion == "skipped"
     assert rows["final"].status == final_status
     assert rows["final"].conclusion == final_conclusion
+
+
+LEAF = {
+    "on": {"workflow_call": {}},
+    "jobs": {
+        "leaf": {"if": "success()", "runs-on": ["self-hosted"], "steps": [{"run": "echo"}]},
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_success_in_a_second_call_reads_the_first_calls_result(
+    monkeypatch, executable_workflow, db_session, test_user,  # noqa: F811
+):
+    """A -> middle -> B, each of A and B a reusable call. ``B / leaf``
+    (``if: success()``) reaches ``A / optional``, skipped by its own ``if:``,
+    from outside B: it is judged as the call ``A``, which succeeded."""
+    caller = {
+        "name": "caller",
+        "jobs": {
+            "A": {"uses": "./.github/workflows/called.yml"},
+            "middle": {"needs": ["A"], "runs-on": ["self-hosted"], "steps": [{"run": "echo"}]},
+            "B": {"needs": ["middle"], "uses": "./.github/workflows/leaf.yml"},
+        },
+    }
+    _repo, workflow, _ = executable_workflow
+    run = await _run(
+        monkeypatch, db_session, workflow, test_user, caller,
+        {"called.yml": OPTIONAL, "leaf.yml": LEAF},
+    )
+    rows = await _finish(db_session, run, {"A / build": "success"})
+    assert rows["A / optional"].conclusion == "skipped"
+    assert rows["middle"].status == "queued"
+    rows = await _finish(db_session, run, {"middle": "success"})
+    assert rows["B / leaf"].status == "queued"

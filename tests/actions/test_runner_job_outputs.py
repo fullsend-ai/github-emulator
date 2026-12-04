@@ -387,3 +387,41 @@ async def test_outputs_of_an_event_that_waited_on_the_lock_are_not_kept(
     db_session.expire_all()
     job = (await db_session.execute(select(WorkflowJob).where(WorkflowJob.id == job_id))).scalar_one()
     assert not job.outputs
+
+
+async def test_two_events_waiting_on_the_lock_keep_the_first_result_and_outputs(
+    client, db_session, uses_workflow, test_token  # noqa: F811
+):
+    """Both events load the running job and pass the status check, then wait
+    for the runner's lock. The one that gets it first completes the job; the
+    other replaces neither the result nor the outputs."""
+    from app.models.actions import Runner
+
+    body = await _claim_job(client, test_token)
+    token = body["variables"]["system.github.token"]["Value"]
+    job = (await db_session.execute(select(WorkflowJob))).scalars().first()
+    job_id, runner_id = job.id, job.runner_id
+
+    lock = dt._runner_lock(runner_id)
+    await lock.acquire()
+    try:
+        first = asyncio.create_task(
+            _raise(client, body, token, _event(body["jobId"], {"stage": {"value": "first"}}))
+        )
+        await asyncio.sleep(0.2)
+        second = asyncio.create_task(_raise(client, body, token, {
+            **_event(body["jobId"], {"stage": {"value": "second"}}), "result": "failed",
+        }))
+        await asyncio.sleep(0.2)
+        assert not first.done() and not second.done()
+    finally:
+        lock.release()
+    assert (await first).status_code == 200
+    assert (await second).status_code == 200
+
+    db_session.expire_all()
+    job = (await db_session.execute(select(WorkflowJob).where(WorkflowJob.id == job_id))).scalar_one()
+    assert (job.status, job.conclusion) == ("completed", "success")
+    assert job.outputs == {"stage": "first"}
+    runner = (await db_session.execute(select(Runner).where(Runner.id == runner_id))).scalar_one()
+    assert runner.busy is False

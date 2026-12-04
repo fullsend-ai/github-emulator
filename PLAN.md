@@ -25,6 +25,7 @@ Actions visibility and runner evaluation.
 
 ## Completed Tasks
 
+- `docs/tasks/done/ref-write-ordering-and-push-replay.md`
 - `docs/tasks/done/graphql-review-threads-and-minimize.md`
 - `docs/tasks/done/graphql-update-refs.md`
 - `docs/tasks/done/org-actions-variables.md`
@@ -196,6 +197,7 @@ Actions visibility and runner evaluation.
 - `docs/bugs/fixed/ci-stack-start-gives-up-after-30-seconds.md`
 - `docs/bugs/fixed/cross-fork-compare-commit-urls-name-the-base-repository.md`
 - `docs/bugs/fixed/emulator-runner-expression-functions-differ-from-actions.md`
+- `docs/bugs/fixed/one-runner-claims-two-jobs.md`
 
 ## Decisions
 

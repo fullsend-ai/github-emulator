@@ -11,11 +11,14 @@ started no workflow.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
+from app.database_retry import is_sqlite_database_locked
 from app.middleware.error_handler import RetryableDatabaseError
 from app.models.issue import Issue
 from app.models.pull_request import PullRequest
@@ -38,14 +41,19 @@ async def after_api_commit(
 ) -> None:
     """Process a branch moved from ``before`` to ``after`` by an API commit."""
     from app.services.merge_readiness_service import reevaluate_auto_merges
-    from app.services.workflow_service import process_push_event
+    from app.services.workflow_service import process_push_event, replayable_push
 
     repository_id, user_id = repository.id, user.id
-    # The route resolved the repository without its relationships (raiseload);
-    # push processing reads its owner and organization, so load it afresh.
-    repository = (await db.execute(
-        select(Repository).where(Repository.id == repository_id).execution_options(populate_existing=True)
-    )).scalar_one()
+
+    async def load_repository() -> Repository:
+        # The route resolved the repository without its relationships
+        # (raiseload); push processing reads its owner and organization, so
+        # load it afresh.
+        return (await db.execute(
+            select(Repository).where(Repository.id == repository_id).execution_options(populate_existing=True)
+        )).scalar_one()
+
+    repository = await load_repository()
     # Read now: a rollback below expires the loaded objects.
     disk_path, full_name = repository.disk_path, repository.full_name
 
@@ -56,17 +64,38 @@ async def after_api_commit(
     current = await ref_sha(disk_path, full_ref(branch)) == after
     if not current:
         logger.info("%s:%s moved past %s before its push was processed", full_name, branch, after)
-    try:
-        await process_push_event(
-            db, repository, user,
-            before_sha=before, ref_name=branch, after_sha=after,
-            created=before is None, deleted=False, update_heads=current,
-        )
-    except Exception:
-        # The commit is made; a dispatch failure must not leave the pull
-        # request heads below unrecorded (as after a git push).
-        logger.exception("push activity for %s:%s failed", full_name, branch)
-        await db.rollback()
+    # A database lock while the push is processed rolls it back; it is
+    # replayed, skipping what an earlier attempt already sent or committed,
+    # so the request does not succeed with its push activity dropped.
+    attempts = max(1, settings.SQLITE_WRITE_RETRY_ATTEMPTS)
+    delay = max(0, settings.SQLITE_WRITE_RETRY_DELAY_MS) / 1000
+    with replayable_push():
+        for attempt in range(1, attempts + 1):
+            try:
+                await process_push_event(
+                    db, repository, user,
+                    before_sha=before, ref_name=branch, after_sha=after,
+                    created=before is None, deleted=False, update_heads=current,
+                )
+                break
+            except Exception as exc:
+                # The commit is made; a dispatch failure must not leave the
+                # pull request heads below unrecorded (as after a git push).
+                await db.rollback()
+                if not (is_sqlite_database_locked(exc) or isinstance(exc, RetryableDatabaseError)):
+                    logger.exception("push activity for %s:%s failed", full_name, branch)
+                    break
+                if attempt >= attempts:
+                    logger.warning(
+                        "push activity for %s:%s dropped after %d attempts: database busy",
+                        full_name, branch, attempt,
+                    )
+                    break
+                logger.info("push activity for %s:%s met a database lock; replaying", full_name, branch)
+                if delay:
+                    await asyncio.sleep(delay)
+                repository = await load_repository()
+                await db.refresh(user)
     if not current:
         return
 
