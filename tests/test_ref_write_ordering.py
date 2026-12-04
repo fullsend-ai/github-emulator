@@ -36,9 +36,14 @@ ZERO = "0" * 40
 
 def _commit_on(disk_path, parent, message):
     """A new commit on top of ``parent``, as a git client would push it."""
+    identity = {
+        f"GIT_{role}_{field}": value
+        for role in ("AUTHOR", "COMMITTER")
+        for field, value in (("NAME", "Test"), ("EMAIL", "test@example.com"))
+    }
     return subprocess.run(
         ["git", "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m", message],
-        env={**os.environ, "GIT_DIR": disk_path}, check=True, capture_output=True, text=True,
+        env={**os.environ, **identity, "GIT_DIR": disk_path}, check=True, capture_output=True, text=True,
     ).stdout.strip()
 
 
