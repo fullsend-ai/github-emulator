@@ -189,4 +189,5 @@ the others in your shell, or add them to `.env` after the last
 
 - [ADR-0001: Prefer real runner compatibility for Actions](../decisions/ADR-0001-actions-runner-strategy.md)
 - [ADR-0004: Actions results service for artifacts](../decisions/ADR-0004-actions-results-service-for-artifacts.md)
+- [Runner broker protocol](runner-broker-protocol.md): the broker's protocol additions and its in-memory state.
 - [Configuration](configuration.md) for the emulator-side Actions settings.
