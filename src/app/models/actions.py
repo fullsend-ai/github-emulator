@@ -16,6 +16,10 @@ class Runner(Base):
     status: Mapped[str] = mapped_column(String, default="offline")
     labels: Mapped[list] = mapped_column(JSON, default=list)
     busy: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The job most recently handed to this runner, written with the claim. Not a
+    # foreign key: the job may be deleted with its repository while the runner
+    # still runs it. The broker reads it to rebuild a hold a restart forgot.
+    held_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     token_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     # PEM of the RSA key an upstream actions/runner registers; its OAuth
     # client assertion must be signed with the matching private key.

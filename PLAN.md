@@ -25,6 +25,7 @@ Actions visibility and runner evaluation.
 
 ## Completed Tasks
 
+- `docs/tasks/done/runner-broker-protocol-and-state.md`
 - `docs/tasks/done/ref-write-ordering-and-push-replay.md`
 - `docs/tasks/done/graphql-review-threads-and-minimize.md`
 - `docs/tasks/done/graphql-update-refs.md`
@@ -196,6 +197,7 @@ Actions visibility and runner evaluation.
 - `docs/bugs/fixed/ci-stack-tls-ca-rejected-by-python-3-13.md`
 - `docs/bugs/fixed/ci-stack-start-gives-up-after-30-seconds.md`
 - `docs/bugs/fixed/cross-fork-compare-commit-urls-name-the-base-repository.md`
+- `docs/bugs/fixed/cancellation-lost-after-a-broker-restart.md`
 - `docs/bugs/fixed/one-runner-claims-two-jobs.md`
 
 ## Decisions
@@ -204,6 +206,7 @@ Actions visibility and runner evaluation.
 - `docs/decisions/ADR-0002-artifact-storage-on-disk.md`
 - `docs/decisions/ADR-0003-org-memberships-are-active-on-add.md`
 - `docs/decisions/ADR-0004-actions-results-service-for-artifacts.md`
+- `docs/decisions/ADR-0005-runner-broker-state-in-one-process.md`
 
 ## CC-43
 
