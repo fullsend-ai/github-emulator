@@ -1770,86 +1770,88 @@ class Mutation:
                 f"{current_user.login} does not have the correct permissions to execute `UpdateRefs`",
             )
 
-        from app.services.repository_lock import hold_repository_lock
-
-        # One ref write to this repository at a time, until the response is
-        # sent: the pull request heads below must not go back over a newer
-        # head another writer records meanwhile.
-        await hold_repository_lock(repo.id)
-        try:
-            planned = await ref_update_service.plan(repo.disk_path, input.ref_updates)
-            branches = {
-                branch.name: branch
-                for branch in (await db.execute(
-                    select(Branch).where(
-                        Branch.repo_id == repo.id,
-                        Branch.name.in_([u.branch for u in planned if u.branch]),
-                    )
-                )).scalars().all()
-            }
-            for update in planned:
-                if update.after is None and update.branch == (repo.default_branch or "main"):
-                    raise RefUpdateError("UNPROCESSABLE", f"Cannot delete the default branch {update.name}")
-                branch = branches.get(update.branch) if update.branch else None
-                protection = branch.protection if branch is not None and branch.protected else None
-                if protection is None:
-                    continue
-                if protection.lock_branch:
-                    raise RefUpdateError("UNPROCESSABLE", f"{update.name} is locked")
-                if update.forced and not protection.allow_force_pushes:
-                    raise RefUpdateError("UNPROCESSABLE", f"Cannot force-update the protected branch {update.name}")
-                if update.after is None and not protection.allow_deletions:
-                    raise RefUpdateError("UNPROCESSABLE", f"Cannot delete the protected branch {update.name}")
-            await ref_update_service.apply(repo.disk_path, planned)
-        except RefUpdateError as exc:
-            raise _typed_error(exc.kind, str(exc)) from None
-
-        changed = [u for u in planned if u.branch and u.before != u.after]
-        for update in changed:
-            branch = branches.get(update.branch)
-            if update.after is None:
-                if branch is not None:
-                    await db.delete(branch)
-            elif branch is None:
-                db.add(Branch(repo_id=repo.id, name=update.branch, sha=update.after))
-            else:
-                branch.sha = update.after
-        if changed:
-            repo.pushed_at = datetime.now(timezone.utc)
-        await db.commit()
-
-        # As after a git push: push activity per changed branch, which also
-        # moves open pull requests' heads and raises their synchronize
-        # activity; then auto-merge readiness.
         from app.models.issue import Issue as IssueModel
         from app.models.pull_request import PullRequest as PRModel
         from app.services.merge_readiness_service import reevaluate_auto_merges
+        from app.services.repository_lock import repository_write_lock
         from app.services.workflow_service import process_push_event
 
-        for update in changed:
-            # The refs have moved; a dispatch failure must not leave the
-            # pull request heads below unrecorded (as after a git push).
+        # One ref write to this repository at a time, from the ref moves
+        # through the pull request heads: those must not go back over a newer
+        # head another writer records meanwhile. The lock is released when
+        # this field is done rather than held to the end of the request, so
+        # aliased updateRefs fields on different repositories never hold one
+        # lock while waiting for another.
+        async with repository_write_lock(repo.id):
             try:
-                await process_push_event(
-                    db, repo, current_user,
-                    before_sha=update.before, ref_name=update.branch, after_sha=update.after,
-                    created=update.before is None, deleted=update.after is None, forced=update.forced,
-                )
-            except Exception:
-                logger.exception("updateRefs: push activity for %s failed", update.name)
-                await db.rollback()
-                await db.refresh(repo)
-            if update.after is not None:
-                heads = (await db.execute(
-                    select(PRModel).join(IssueModel, PRModel.issue_id == IssueModel.id).where(
-                        PRModel.repo_id == repo.id, PRModel.head_ref == update.branch, IssueModel.state == "open",
-                        same_repository_head(repo.id),
+                planned = await ref_update_service.plan(repo.disk_path, input.ref_updates)
+                branches = {
+                    branch.name: branch
+                    for branch in (await db.execute(
+                        select(Branch).where(
+                            Branch.repo_id == repo.id,
+                            Branch.name.in_([u.branch for u in planned if u.branch]),
+                        )
+                    )).scalars().all()
+                }
+                for update in planned:
+                    if update.after is None and update.branch == (repo.default_branch or "main"):
+                        raise RefUpdateError("UNPROCESSABLE", f"Cannot delete the default branch {update.name}")
+                    branch = branches.get(update.branch) if update.branch else None
+                    protection = branch.protection if branch is not None and branch.protected else None
+                    if protection is None:
+                        continue
+                    if protection.lock_branch:
+                        raise RefUpdateError("UNPROCESSABLE", f"{update.name} is locked")
+                    if update.forced and not protection.allow_force_pushes:
+                        raise RefUpdateError("UNPROCESSABLE", f"Cannot force-update the protected branch {update.name}")
+                    if update.after is None and not protection.allow_deletions:
+                        raise RefUpdateError("UNPROCESSABLE", f"Cannot delete the protected branch {update.name}")
+                await ref_update_service.apply(repo.disk_path, planned)
+            except RefUpdateError as exc:
+                raise _typed_error(exc.kind, str(exc)) from None
+
+            changed = [u for u in planned if u.branch and u.before != u.after]
+            for update in changed:
+                branch = branches.get(update.branch)
+                if update.after is None:
+                    if branch is not None:
+                        await db.delete(branch)
+                elif branch is None:
+                    db.add(Branch(repo_id=repo.id, name=update.branch, sha=update.after))
+                else:
+                    branch.sha = update.after
+            if changed:
+                repo.pushed_at = datetime.now(timezone.utc)
+            await db.commit()
+
+            # As after a git push: push activity per changed branch, which also
+            # moves open pull requests' heads and raises their synchronize
+            # activity; then auto-merge readiness.
+            for update in changed:
+                # The refs have moved; a dispatch failure must not leave the
+                # pull request heads below unrecorded (as after a git push).
+                try:
+                    await process_push_event(
+                        db, repo, current_user,
+                        before_sha=update.before, ref_name=update.branch, after_sha=update.after,
+                        created=update.before is None, deleted=update.after is None, forced=update.forced,
                     )
-                )).scalars().all()
-                for pull_request in heads:
-                    pull_request.head_sha = update.after
-                    pull_request.last_push_by_id = current_user.id
-        await db.commit()
+                except Exception:
+                    logger.exception("updateRefs: push activity for %s failed", update.name)
+                    await db.rollback()
+                    await db.refresh(repo)
+                if update.after is not None:
+                    heads = (await db.execute(
+                        select(PRModel).join(IssueModel, PRModel.issue_id == IssueModel.id).where(
+                            PRModel.repo_id == repo.id, PRModel.head_ref == update.branch, IssueModel.state == "open",
+                            same_repository_head(repo.id),
+                        )
+                    )).scalars().all()
+                    for pull_request in heads:
+                        pull_request.head_sha = update.after
+                        pull_request.last_push_by_id = current_user.id
+            await db.commit()
         if changed:
             await reevaluate_auto_merges(db, repo.id)
 

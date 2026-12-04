@@ -329,3 +329,41 @@ async def test_moving_back_a_ref_of_a_repository_gone_from_disk_does_not_raise(t
     from app.services.git_service import move_ref_back
 
     assert await move_ref_back(str(tmp_path / "gone.git"), "refs/heads/main", None, "a" * 40) is False
+
+
+@pytest.mark.asyncio
+async def test_aliased_update_refs_on_two_repositories_do_not_deadlock(client, test_token, monkeypatch):
+    """Two requests update the same two repositories in opposite orders: each
+    field's lock is released before the next field, so neither request holds
+    one repository's lock while waiting for the other's."""
+    from tests.test_update_refs_graphql import _head, _repo as _graphql_repo
+
+    node_a, head_a = await _graphql_repo(client, test_token, "order-deadlock-a")
+    node_b, head_b = await _graphql_repo(client, test_token, "order-deadlock-b")
+    paused, release = _pause_first_push(monkeypatch)
+
+    def request(first, second, ref):
+        def field(alias, node, head):
+            return (
+                f'{alias}: updateRefs(input: {{repositoryId: "{node}", refUpdates: '
+                f'[{{name: "{ref}", beforeOid: "{ZERO}", afterOid: "{head}", force: false}}]}}) '
+                "{ clientMutationId }"
+            )
+
+        query = "mutation { " + field("first", *first) + " " + field("second", *second) + " }"
+        return client.post("/api/graphql", json={"query": query}, headers=auth_headers(test_token))
+
+    # Request one pauses inside its first field, holding repository a's lock.
+    one = asyncio.create_task(request((node_a, head_a), (node_b, head_b), "refs/heads/one"))
+    await paused.wait()
+    # Request two's first field takes repository b's lock, then it waits for a's.
+    two = asyncio.create_task(request((node_b, head_b), (node_a, head_a), "refs/heads/two"))
+    await asyncio.sleep(0.3)
+    release.set()
+
+    responses = await asyncio.wait_for(asyncio.gather(one, two), timeout=15)
+    for response in responses:
+        assert response.status_code == 200, response.text
+        assert "errors" not in response.json(), response.text
+    assert await _head(client, test_token, "order-deadlock-a", "one") == head_a
+    assert await _head(client, test_token, "order-deadlock-b", "two") == head_b

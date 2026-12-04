@@ -57,8 +57,11 @@ def release_held(locks: dict) -> None:
 async def repository_write_lock(repository_id: int):
     """Hold ``repository_id``'s write lock for the block.
 
-    For work outside a request (the git transport's post-push task). Inside
-    a block or a request that already holds the lock, it is not taken again.
+    For work outside a request (the git transport's post-push task) and for
+    a write that must not keep the lock to the end of its request (GraphQL
+    ``updateRefs``: a request of several fields could otherwise hold one
+    repository's lock while waiting for another's). Inside a block or a
+    request that already holds the lock, it is not taken again.
     """
     owned = _owned.get() or {}
     locks = held.get()
