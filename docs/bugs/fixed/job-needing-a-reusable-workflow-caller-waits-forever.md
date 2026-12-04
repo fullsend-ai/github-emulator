@@ -43,6 +43,13 @@ the run. A job with `needs: <caller>`:
   `deploy / call` call. A failed called job still skips `middle` and makes
   `success()` false and `failure()` true for `final`, as behind a plain
   failed job.
+- Each ancestor's caller is found in the innermost workflow it shares with
+  the job being decided, so a path that crosses into another call is judged
+  the same way (#73). For `A -> middle -> B`, `A` and `B` both reusable
+  calls and `A` holding one job skipped by its own `if:`, `B / leaf` on
+  `if: success()` now runs. Before, the caller was looked up only with
+  `B / leaf`'s own prefix (`B / `), so `A / optional` was not counted as
+  `A` and `B / leaf` was skipped.
 - Nested calls re-prefix those keys at each level.
 - A caller inside a called workflow keeps its own alias inside the outer
   caller's alias (`callers`). The outer call's outputs can then read

@@ -43,6 +43,14 @@ def _caller_of(key: str, prefix: str) -> str | None:
     return prefix + rest.split(" / ", 1)[0]
 
 
+def _scopes(key: str) -> list[str]:
+    """The prefixes of the workflows enclosing job ``key``, innermost first:
+    ``a / b / c`` gives ``"a / b / "``, ``"a / "`` and ``""``, the top-level
+    workflow's."""
+    parts = key.split(" / ")[:-1]
+    return [" / ".join(parts[:i]) + " / " for i in range(len(parts), 0, -1)] + [""]
+
+
 def _ancestors(
     job: WorkflowJob, all_jobs, key_results: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
@@ -57,13 +65,16 @@ def _ancestors(
     with the call's result (``alias_result``: the worst of its called jobs'
     results) returned alongside, since ``job`` has no ``needs`` entry for
     that caller.
+
+    Each ancestor is resolved in the innermost workflow it shares with
+    ``job``, so a path that leaves ``job``'s called workflow and enters
+    another call (``A -> middle -> B``) sees ``A / <job>`` as the call ``A``.
     """
     from app.services.workflow_service import _combined_result
 
     key_results = key_results or {}
     needs_by_key = {(j.job_key or j.name): list(j.needs or []) for j in all_jobs}
-    own_key = job.job_key or job.name
-    prefix = own_key.rsplit(" / ", 1)[0] + " / " if " / " in own_key else ""
+    scopes = _scopes(job.job_key or job.name)
     called = _called_jobs(job)
     seen: list[str] = []
     results: dict[str, str] = {}
@@ -76,6 +87,7 @@ def _ancestors(
         visited.add(key)
         name = called.get(key)
         if name is None:
+            prefix = next(scope for scope in scopes if key.startswith(scope))
             name = _caller_of(key, prefix) or key
             if name != key and name not in results:
                 result = ""
