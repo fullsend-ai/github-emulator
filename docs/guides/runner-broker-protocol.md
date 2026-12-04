@@ -121,17 +121,14 @@ for why the state is not persisted.
 
 A restart empties the maps while the runners keep running their jobs. On the
 next poll from a runner that the database records as busy, the broker
-rebuilds the runner's hold:
-
-- **From the database.** The candidate is the runner's newest job that is
-  still in progress or was cancelled. A finished job keeps its runner and
-  its cancelled conclusion, so this may be an older job than the one the
-  runner holds.
-- **From `lastMessageId`.** This is read whether or not there is a database
-  candidate. The held job is the one the runner's last message names when
-  that job no longer exists (its repository was deleted) and is newer than
-  the candidate, or when there is no candidate. Job ids only grow, so a
-  deleted job named by the runner outranks an older cancelled one.
+rebuilds the runner's hold from `runners.held_job_id`, the job the claim
+last handed it. The job need not still exist: a job deleted with its
+repository is still held, and its cancellation is sent. The database's jobs
+cannot say which job a runner holds. A finished job keeps its runner and its
+cancelled conclusion, and job ids follow creation order, not hand-out order,
+so a runner can be handed a job with a lower id than its previous one. A
+runner that was busy before the column existed has none recorded; its newest
+job still in progress or cancelled stands in until its next hand-out.
 
 The runner then still gets the cancellation of the job it holds. The
 acknowledgements are not rebuilt: after a restart a runner may get a

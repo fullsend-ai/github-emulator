@@ -18,7 +18,7 @@ and the cancellation.
 import json
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.api import actions_distributed_task as dt
 from app.models.actions import Runner, WorkflowJob
@@ -188,3 +188,61 @@ async def test_after_a_restart_a_deleted_job_older_than_the_cancelled_one_does_n
     assert resp.json()["messageType"] == "JobCancellation"
     assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", newer)
     assert dt._holding[runner_id] == (newer, dt._workflow_guid("job", newer))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["Online", "Busy"])
+async def test_after_a_restart_the_held_job_is_not_taken_for_a_cancelled_one_with_a_higher_id(
+    client, db_session, test_user, test_token, status
+):
+    run = await _workflow(client, db_session, test_user, test_token, jobs=2)
+    low, high = sorted((await db_session.execute(
+        select(WorkflowJob.id).where(WorkflowJob.run_id == run.id)
+    )).scalars().all())
+    runner_id, headers, session_id = await _runner(client, test_token)
+    # An org runner takes the job created last first (the other waits), has it
+    # cancelled, and is then handed the job created first: hand-out order is
+    # not creation order.
+    await db_session.execute(update(WorkflowJob).where(WorkflowJob.id == low).values(status="waiting"))
+    await db_session.commit()
+    assert await _take_job(client, headers, session_id) == high
+    await _cancel(db_session, high)
+    cancelled = await _poll(client, headers, session_id, high, "Online")
+    assert cancelled.json()["messageType"] == "JobCancellation"
+    assert (await _ack(client, headers, session_id, cancelled.json()["messageId"])).status_code == 200
+    await db_session.execute(update(WorkflowJob).where(WorkflowJob.id == low).values(status="queued"))
+    await db_session.commit()
+    handed = await _poll(client, headers, session_id, cancelled.json()["messageId"], "Online")
+    assert int(json.loads(handed.json()["body"])["requestId"]) == low
+    assert (await _ack(client, headers, session_id, low)).status_code == 200
+    _restart()
+    # The job it holds is deleted with its repository; the finished, cancelled
+    # job with the higher id keeps the runner and its conclusion.
+    await db_session.execute(delete(WorkflowJob).where(WorkflowJob.id == low))
+    await db_session.commit()
+
+    resp = await _poll(client, headers, session_id, low, status)
+    assert resp.status_code == 200
+    assert resp.json()["messageType"] == "JobCancellation"
+    assert resp.json()["messageId"] == dt._CANCELLATION_MESSAGE_BASE + low
+    assert json.loads(resp.json()["body"])["jobId"] == dt._workflow_guid("job", low)
+    assert dt._holding[runner_id] == (low, dt._workflow_guid("job", low))
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_runner_with_no_recorded_job_holds_its_newest_cancelled_one(
+    client, db_session, test_user, test_token
+):
+    await _workflow(client, db_session, test_user, test_token, jobs=1)
+    runner_id, headers, session_id = await _runner(client, test_token)
+    job_id = await _take_job(client, headers, session_id)
+    # A runner claimed before held_job_id existed.
+    await db_session.execute(update(Runner).where(Runner.id == runner_id).values(held_job_id=None))
+    await db_session.commit()
+    _restart()
+    await _cancel(db_session, job_id)
+
+    resp = await _poll(client, headers, session_id, job_id, "Online")
+    assert resp.status_code == 200
+    assert resp.json()["messageType"] == "JobCancellation"
+    assert dt._holding[runner_id] == (job_id, dt._workflow_guid("job", job_id))

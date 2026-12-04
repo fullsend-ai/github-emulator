@@ -42,10 +42,12 @@ Two alternatives were raised in #72:
   broker protocol guide states that running more than one worker is
   unsupported.
 - **Rebuild after a restart.** The state stays in memory. A busy runner's
-  hold is rebuilt on its first poll after a restart: from its newest job in
-  progress or cancelled, unless a deleted, newer job its `lastMessageId`
-  names takes its place.
-  Its cancellation is therefore still sent.
+  hold is rebuilt on its first poll after a restart, from
+  `runners.held_job_id`, which the job claim writes. That is one extra
+  column in a write the claim already makes, not a write per poll. Job ids
+  and the database's finished jobs cannot say which job a runner was handed
+  last. Its cancellation is therefore still sent, even for a job deleted
+  with its repository.
 - **Acknowledgements are not rebuilt.** A runner may get a cancellation
   once more after a restart, and ignores it if it no longer runs that job.
 

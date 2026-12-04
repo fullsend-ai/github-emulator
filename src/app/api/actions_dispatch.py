@@ -559,7 +559,7 @@ async def _claim_queued_job(db, job: WorkflowJob, runner: Runner) -> bool | None
                 WorkflowJob.id != job.id,
             ),
         )
-        .values(busy=True, status="busy")
+        .values(busy=True, status="busy", held_job_id=job.id)
         .execution_options(synchronize_session=False)
     )
     if reserved.rowcount != 1:

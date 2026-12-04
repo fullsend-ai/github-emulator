@@ -1194,7 +1194,7 @@ def _reset_broker_state() -> None:
         state.clear()
 
 
-async def _restore_hold(runner: Runner, last_message_id: str, db) -> None:
+async def _restore_hold(runner: Runner, db) -> None:
     """Rebuild the hold of a busy runner whose hold a restart forgot.
 
     ``_holding`` lives in process memory; a restart empties it while the
@@ -1204,39 +1204,30 @@ async def _restore_hold(runner: Runner, last_message_id: str, db) -> None:
     with its repository left nothing to send a cancellation for. Either way
     the cancellation never reached the runner.
 
-    The held job is the runner's newest job still in progress or cancelled.
-    The job the runner's last message names (its job message id is the job
-    id; a cancellation's id is offset) takes its place when that job no
-    longer exists and is newer: a completed job keeps its cancelled
-    conclusion, so the newest cancelled job may be an older one.
+    The held job is the one the claim recorded on the runner
+    (``Runner.held_job_id``), whether or not it still exists. Neither the
+    database's jobs nor their ids can say which job a runner was handed last:
+    a finished job keeps its runner and cancelled conclusion, and job ids
+    follow creation order, not hand-out order. A runner busy from before that
+    column existed has none recorded; its newest job still in progress or
+    cancelled stands in.
     """
     if runner.id in _holding:
         return
-    await db.refresh(runner, attribute_names=["busy", "status"])
+    await db.refresh(runner, attribute_names=["busy", "status", "held_job_id"])
     if not (runner.busy or runner.status == "busy"):
         return
-    candidate = (await db.execute(
-        select(WorkflowJob.id, WorkflowJob.status)
-        .where(
-            WorkflowJob.runner_id == runner.id,
-            or_(WorkflowJob.status == "in_progress", WorkflowJob.conclusion == "cancelled"),
-        )
-        .order_by(WorkflowJob.started_at.desc(), WorkflowJob.id.desc())
-        .limit(1)
-    )).first()
-    job_id = candidate.id if candidate is not None else None
-    # A completed job keeps its runner_id and cancelled conclusion, so the
-    # database candidate may be an older job than the one the runner holds. The
-    # job the runner's last message names is read whatever the candidate is, and
-    # outranks it when that job is gone and newer (job ids only grow).
-    if last_message_id.isdigit():
-        named = int(last_message_id)
-        if named >= _CANCELLATION_MESSAGE_BASE:
-            named -= _CANCELLATION_MESSAGE_BASE
-        if (job_id is None or named > job_id) and named > 0 and (await db.execute(
-            select(WorkflowJob.id).where(WorkflowJob.id == named)
-        )).scalar_one_or_none() is None:
-            job_id = named
+    job_id = runner.held_job_id
+    if job_id is None:
+        job_id = (await db.execute(
+            select(WorkflowJob.id)
+            .where(
+                WorkflowJob.runner_id == runner.id,
+                or_(WorkflowJob.status == "in_progress", WorkflowJob.conclusion == "cancelled"),
+            )
+            .order_by(WorkflowJob.started_at.desc(), WorkflowJob.id.desc())
+            .limit(1)
+        )).scalar_one_or_none()
     if job_id is None:
         return
     _holding[runner.id] = (job_id, _workflow_guid("job", job_id))
@@ -1656,7 +1647,7 @@ async def dt_get_messages(
                 # A newer poll from this runner replaced this one.
                 return Response(status_code=204)
             # After a restart, before anything reads the hold.
-            await _restore_hold(runner, last_message_id, db)
+            await _restore_hold(runner, db)
             # Every pass, not only the first: a lost hand-out is decided once
             # its acknowledgement window has passed.
             await _settle_idle_runner(runner, status, last_message_id, db)
