@@ -496,7 +496,9 @@ start() {
       echo "port $PORT was taken while the emulator started (launch $attempt of $BIND_ATTEMPTS); listeners on port $PORT:" >&2
       port_holders >&2
       while ! port_free && [ $(($(now_ms) - started)) -lt $((START_TIMEOUT * 1000)) ]; do sleep 0.5; done
-      if ! port_free; then break; fi
+      # Launch again only with the port free and time left: the wait above
+      # also ends at the deadline, and a port freed then is too late.
+      if ! port_free || [ $(($(now_ms) - started)) -ge $((START_TIMEOUT * 1000)) ]; then break; fi
       attempt=$((attempt + 1))
       echo "port $PORT is free; launching the emulator again (launch $attempt of $BIND_ATTEMPTS)" >&2
       launch_emulator
