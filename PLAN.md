@@ -196,6 +196,7 @@ Actions visibility and runner evaluation.
 - `docs/bugs/fixed/runner-end-report-of-a-deleted-job-answers-500.md`
 - `docs/bugs/fixed/ci-stack-tls-ca-rejected-by-python-3-13.md`
 - `docs/bugs/fixed/ci-stack-start-gives-up-after-30-seconds.md`
+- `docs/bugs/fixed/ci-stack-start-fails-when-another-process-holds-the-port.md`
 - `docs/bugs/fixed/cross-fork-compare-commit-urls-name-the-base-repository.md`
 - `docs/bugs/fixed/emulator-runner-expression-functions-differ-from-actions.md`
 - `docs/bugs/fixed/cancellation-lost-after-a-broker-restart.md`
