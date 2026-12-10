@@ -66,6 +66,16 @@ if [ "$1" = -m ] && [ "$2" = uvicorn ]; then
     hang) exec sleep 600 ;;
     exit) echo "stub emulator exiting" >&2; exit 1 ;;
     bind-fail) echo "$bind_error" >&2; exit 1 ;;
+    bind-denied)
+      echo "ERROR:    [Errno 13] error while attempting to bind on address ('127.0.0.1', $port): permission denied" >&2
+      exit 1 ;;
+    bind-fail-then-exit)
+      # Launch 1 fails to bind as uvicorn does; launch 2 exits for another reason.
+      if [ ! -e "$STUB_SITE/bind-failed" ]; then
+        touch "$STUB_SITE/bind-failed"
+        echo "$bind_error" >&2; exit 1
+      fi
+      echo "stub emulator exiting" >&2; exit 1 ;;
   esac
 fi
 exec sleep 600
@@ -243,3 +253,25 @@ def test_a_port_freed_at_the_deadline_is_not_launched_into(stack):
     assert stack.launches() == 1
     assert "launching the emulator again" not in result.stderr
     assert "emulator ready" not in result.stdout
+
+
+def test_a_bind_error_that_is_not_address_in_use_is_not_launched_again(stack):
+    result, _ = stack(mode="bind-denied", delay=0, timeout=30)
+
+    assert result.returncode == 1
+    assert stack.launches() == 1
+    assert "it exited after" in result.stderr
+    assert "was taken" not in result.stderr
+    assert "launching the emulator again" not in result.stderr
+
+
+def test_a_second_launch_that_exits_for_another_reason_is_not_called_a_taken_port(stack):
+    # Only the lines since the latest launch count: launch 1's bind error is
+    # still in emulator.log when launch 2 exits.
+    result, _ = stack(mode="bind-fail-then-exit", delay=0, timeout=30)
+
+    assert result.returncode == 1
+    assert stack.launches() == 2
+    assert "it exited after" in result.stderr
+    assert "stayed in use" not in result.stderr
+    assert "launch 3 of 3" not in result.stderr

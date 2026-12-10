@@ -255,9 +255,12 @@ log_since_launch() {
 }
 
 # uvicorn's "[Errno 98] error while attempting to bind on address ...:
-# address already in use", from the latest launch.
+# address already in use", from the latest launch. Only that errno: the
+# "error while attempting to bind" wrapper is printed for every bind error,
+# and a refused port (EACCES) or an address this machine lacks
+# (EADDRNOTAVAIL) would not be fixed by launching again.
 bind_failed() {
-  log_since_launch | grep -qi 'error while attempting to bind'
+  log_since_launch | grep -qi 'address already in use'
 }
 
 # A throwaway CA and a server certificate for HOST and loopback.
