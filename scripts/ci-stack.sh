@@ -355,11 +355,12 @@ add_nat() {
   fi
   local addrs=("$VM_ADDR") addr chain rule
   if [ -n "$RAW_ADDR" ] && [ "$RAW_ADDR" != "$VM_ADDR" ]; then addrs+=("$RAW_ADDR"); fi
-  : >"$NAT_RULES"
+  # Keep any record remove_nat could not delete, so a later stop retries it.
+  : >>"$NAT_RULES"
   for addr in "${addrs[@]}"; do
     for chain in OUTPUT PREROUTING; do
       rule=("$chain" -d "$addr/32" -p tcp --dport "$PORT" -j DNAT --to-destination "$addr:$LISTEN_PORT")
-      sudo iptables -t nat -I "${rule[@]}"
+      sudo iptables -w -t nat -I "${rule[@]}"
       echo "${rule[*]}" >>"$NAT_RULES"
     done
   done
@@ -367,17 +368,38 @@ add_nat() {
 }
 
 # Delete the rules add_nat recorded. Idempotent: a rule already gone is
-# skipped, and without NAT_RULES this does nothing.
+# skipped, and without NAT_RULES this does nothing. A record that is not in
+# the shape add_nat writes is dropped with a warning, never replayed. A
+# deletion that fails for any other reason (for example the xtables lock) is
+# reported and its record kept in NAT_RULES, so a later stop retries it.
 remove_nat() {
   [ -f "$NAT_RULES" ] || return 0
-  local lines=() line rule
+  local ip='([0-9]{1,3}\.){3}[0-9]{1,3}' shape lines=() line rule err kept=()
+  shape="^(OUTPUT|PREROUTING) -d $ip/32 -p tcp --dport [0-9]+ -j DNAT --to-destination $ip:[0-9]+\$"
   mapfile -t lines <"$NAT_RULES"
   for line in ${lines[@]+"${lines[@]}"}; do
     [ -n "$line" ] || continue
+    if ! [[ $line =~ $shape ]]; then
+      echo "ignoring unexpected record in $NAT_RULES: $line" >&2
+      continue
+    fi
     read -ra rule <<<"$line"
-    sudo iptables -t nat -D "${rule[@]}" 2>/dev/null </dev/null || true
+    if err="$(sudo iptables -w -t nat -D "${rule[@]}" 2>&1 </dev/null)"; then
+      continue
+    fi
+    case "$err" in
+      *"Bad rule"*|*"does a matching rule exist"*|*"No chain/target/match"*|*"rule does not exist"*) ;;
+      *)
+        echo "could not delete iptables nat rule '$line': $err" >&2
+        kept+=("$line")
+        ;;
+    esac
   done
-  rm -f "$NAT_RULES"
+  if [ ${#kept[@]} -gt 0 ]; then
+    printf '%s\n' "${kept[@]}" >"$NAT_RULES"
+  else
+    rm -f "$NAT_RULES"
+  fi
 }
 
 # Resolve HOST (*.localhost) to this machine's own address for every client;

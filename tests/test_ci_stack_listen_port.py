@@ -142,13 +142,13 @@ def test_a_differing_listen_port_adds_rules_and_stop_deletes_exactly_those(stack
     assert result.returncode == 0, result.stderr
     assert stack.bound() == listen
     rules = _rules(stack.port, listen)
-    assert stack.calls() == [f"-t nat -I {rule}" for rule in rules]
+    assert stack.calls() == [f"-w -t nat -I {rule}" for rule in rules]
     assert stack.rules.read_text().splitlines() == rules
     assert f"port {stack.port} forwarded to {listen}" in result.stdout
     assert f"emulator http://127.0.0.1:{stack.port} " in result.stdout
 
     assert stack.run("stop").returncode == 0
-    assert stack.calls()[2:] == [f"-t nat -D {rule}" for rule in rules]
+    assert stack.calls()[2:] == [f"-w -t nat -D {rule}" for rule in rules]
     assert not stack.rules.exists()
 
     # A second stop has nothing left to delete.
@@ -163,7 +163,7 @@ def test_a_failed_start_deletes_the_rules_it_added(stack):
     assert result.returncode == 1
     assert "start failed; stopping what it launched" in result.stderr
     rules = _rules(stack.port, listen)
-    assert stack.calls() == [f"-t nat -I {rule}" for rule in rules] + [f"-t nat -D {rule}" for rule in rules]
+    assert stack.calls() == [f"-w -t nat -I {rule}" for rule in rules] + [f"-w -t nat -D {rule}" for rule in rules]
     assert not stack.rules.exists()
 
 
@@ -276,6 +276,58 @@ def test_rules_cover_the_raw_address_too(tmp_path):
 
     assert result.returncode == 0, result.stderr
     rules = _rules("443", "8443", "10.1.0.4") + _rules("443", "8443", "185.199.108.200")
-    assert calls.read_text().splitlines() == [f"-t nat -I {r}" for r in rules] + [f"-t nat -D {r}" for r in rules]
+    assert calls.read_text().splitlines() == [f"-w -t nat -I {r}" for r in rules] + [f"-w -t nat -D {r}" for r in rules]
     assert "port 443 forwarded to 8443 on 10.1.0.4 185.199.108.200" in result.stdout
+    assert not (tmp_path / "nat-rules").exists()
+
+
+def _run_remove_nat(tmp_path, records: str, iptables: str):
+    """remove_nat, cut from the script, over a nat-rules file holding `records`."""
+    text = SCRIPT.read_text()
+    function = re.search(r"^remove_nat\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
+    bin_dir = tmp_path / f"bin{len(list(tmp_path.glob('bin*')))}"
+    _write_stubs(bin_dir, {"iptables": iptables, "sudo": SUDO})
+    (tmp_path / "nat-rules").write_text(records)
+    script = f"set -euo pipefail\nNAT_RULES={tmp_path}/nat-rules\n{function}remove_nat\n"
+    return subprocess.run(
+        [shutil.which("bash"), "-c", script], capture_output=True, text=True,
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "IPTABLES_CALLS": str(tmp_path / "calls")},
+    )
+
+
+def test_a_failed_deletion_keeps_its_record_and_a_later_stop_retries_it(tmp_path):
+    rules = _rules("443", "8443")
+    fail_first = (
+        '#!/bin/sh\necho "$*" >>"$IPTABLES_CALLS"\n'
+        'case "$*" in *OUTPUT*) echo "Another app is currently holding the xtables lock" >&2; exit 4;; esac\n'
+    )
+    result = _run_remove_nat(tmp_path, "".join(f"{r}\n" for r in rules), fail_first)
+
+    assert result.returncode == 0, result.stderr
+    assert "could not delete iptables nat rule" in result.stderr
+    kept = [r for r in rules if r.startswith("OUTPUT")]
+    assert (tmp_path / "nat-rules").read_text().splitlines() == kept
+
+    result = _run_remove_nat(tmp_path, "".join(f"{r}\n" for r in kept), IPTABLES)
+
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "nat-rules").exists()
+    assert (tmp_path / "calls").read_text().splitlines()[-1] == f"-w -t nat -D {kept[0]}"
+
+
+def test_a_rule_that_is_already_gone_is_not_kept(tmp_path):
+    gone = '#!/bin/sh\necho "iptables: Bad rule (does a matching rule exist in that chain?)." >&2\nexit 1\n'
+    result = _run_remove_nat(tmp_path, "".join(f"{r}\n" for r in _rules("443", "8443")), gone)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert not (tmp_path / "nat-rules").exists()
+
+
+def test_a_record_not_in_the_shape_add_nat_writes_is_not_replayed(tmp_path):
+    result = _run_remove_nat(tmp_path, "OUTPUT 1\n-F\n", IPTABLES)
+
+    assert result.returncode == 0, result.stderr
+    assert "ignoring unexpected record" in result.stderr
+    assert not (tmp_path / "calls").exists()
     assert not (tmp_path / "nat-rules").exists()
