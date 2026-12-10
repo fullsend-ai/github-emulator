@@ -254,30 +254,102 @@ def test_a_differing_listen_port_without_passwordless_sudo_is_refused(tmp_path, 
     assert not (tmp_path / "calls").exists()
 
 
-def test_rules_cover_the_raw_address_too(tmp_path):
-    """add_nat and remove_nat, cut from the script, with CI_STACK_RAW_ADDR set."""
+# An iptables that keeps the nat table in $IPTABLES_RULES, one rule per line,
+# so -C sees what -I added and -D deletes the first match.
+IPTABLES_TABLE = """#!/bin/sh
+echo "$*" >>"$IPTABLES_CALLS"
+op="$4"
+shift 4
+rule="$*"
+touch "$IPTABLES_RULES"
+case "$op" in
+  -C) grep -qxF -- "$rule" "$IPTABLES_RULES" || { echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2; exit 1; } ;;
+  -I) echo "$rule" >>"$IPTABLES_RULES" ;;
+  -D)
+    grep -qxF -- "$rule" "$IPTABLES_RULES" || { echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2; exit 1; }
+    awk -v r="$rule" '!done && $0 == r { done = 1; next } { print }' "$IPTABLES_RULES" >"$IPTABLES_RULES.new"
+    mv "$IPTABLES_RULES.new" "$IPTABLES_RULES"
+    ;;
+esac
+"""
+
+
+def _loopback_rule(public: str, listen: str) -> str:
+    return f"OUTPUT -d 127.0.0.1/32 -p tcp --dport {public} -j DNAT --to-destination 127.0.0.1:{listen}"
+
+
+def _run_add_nat(tmp_path: Path, settings: str, commands: str, table: str = ""):
+    """add_nat and remove_nat, cut from the script, on a stub nat table
+    that starts with `table`, with this machine's address 10.1.0.4."""
     text = SCRIPT.read_text()
     functions = "".join(
         re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S).group(0)
         for name in ("vm_address", "add_nat", "remove_nat")
     )
-    bin_dir = tmp_path / "bin"
-    _write_stubs(bin_dir, {"iptables": IPTABLES, "sudo": SUDO,
+    bin_dir = tmp_path / f"bin{len(list(tmp_path.glob('bin*')))}"
+    _write_stubs(bin_dir, {"iptables": IPTABLES_TABLE, "sudo": SUDO,
                            "ip": IP.replace("127.0.0.1", "10.1.0.4")})
-    calls = tmp_path / "calls"
-    script = (
-        f"set -euo pipefail\nPORT=443 LISTEN_PORT=8443 RAW_ADDR=185.199.108.200 NAT_RULES={tmp_path}/nat-rules\n"
-        f"{functions}add_nat\nremove_nat\nremove_nat\n"
-    )
-    result = subprocess.run(
+    (tmp_path / "table").write_text(table)
+    script = f"set -euo pipefail\n{settings} NAT_RULES={tmp_path}/nat-rules\n{functions}{commands}"
+    return subprocess.run(
         [shutil.which("bash"), "-c", script], capture_output=True, text=True,
-        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "IPTABLES_CALLS": str(calls)},
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "IPTABLES_CALLS": str(tmp_path / "calls"),
+             "IPTABLES_RULES": str(tmp_path / "table")},
     )
 
+
+def test_rules_cover_the_raw_address_too(tmp_path):
+    """add_nat and remove_nat with CI_STACK_RAW_ADDR set."""
+    result = _run_add_nat(tmp_path, "PORT=443 LISTEN_PORT=8443 RAW_ADDR=185.199.108.200",
+                          "add_nat\nremove_nat\nremove_nat\n")
+
     assert result.returncode == 0, result.stderr
+    loopback = _loopback_rule("443", "8443")
     rules = _rules("443", "8443", "10.1.0.4") + _rules("443", "8443", "185.199.108.200")
-    assert calls.read_text().splitlines() == [f"-w -t nat -I {r}" for r in rules] + [f"-w -t nat -D {r}" for r in rules]
-    assert "port 443 forwarded to 8443 on 10.1.0.4 185.199.108.200" in result.stdout
+    assert (tmp_path / "calls").read_text().splitlines() == (
+        [f"-w -t nat -I {r}" for r in rules]
+        + [f"-w -t nat -C {loopback}", f"-w -t nat -I {loopback}"]
+        + [f"-w -t nat -D {r}" for r in rules + [loopback]]
+    )
+    assert "port 443 forwarded to 8443 on 10.1.0.4 185.199.108.200 127.0.0.1" in result.stdout
+    assert not (tmp_path / "nat-rules").exists()
+    assert (tmp_path / "table").read_text() == ""
+
+
+def test_a_differing_listen_port_forwards_loopback_and_stop_deletes_that_rule(tmp_path):
+    """curl and git send ghemu.localhost to 127.0.0.1 themselves (#152)."""
+    settings = "HOST=ghemu.localhost PORT=443 LISTEN_PORT=9443 RAW_ADDR="
+    result = _run_add_nat(tmp_path, settings, "add_nat\n")
+
+    assert result.returncode == 0, result.stderr
+    loopback = _loopback_rule("443", "9443")
+    rules = _rules("443", "9443", "10.1.0.4") + [loopback]
+    assert (tmp_path / "nat-rules").read_text().splitlines() == rules
+    assert (tmp_path / "table").read_text().splitlines() == rules
+    assert "port 443 forwarded to 9443 on 10.1.0.4 127.0.0.1" in result.stdout
+
+    # stop: remove_nat replays the 127.0.0.1 record too.
+    result = _run_add_nat(tmp_path, settings, "remove_nat\n", table=(tmp_path / "table").read_text())
+
+    assert result.returncode == 0, result.stderr
+    assert "ignoring unexpected record" not in result.stderr
+    assert (tmp_path / "calls").read_text().splitlines()[-1] == f"-w -t nat -D {loopback}"
+    assert (tmp_path / "table").read_text() == ""
+    assert not (tmp_path / "nat-rules").exists()
+
+
+def test_an_existing_loopback_rule_is_not_added_again_or_deleted(tmp_path):
+    loopback = _loopback_rule("443", "9443")
+    result = _run_add_nat(tmp_path, "PORT=443 LISTEN_PORT=9443 RAW_ADDR=", "add_nat\nremove_nat\n",
+                          table=f"{loopback}\n")
+
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert f"-w -t nat -C {loopback}" in calls
+    assert f"-w -t nat -I {loopback}" not in calls
+    assert f"-w -t nat -D {loopback}" not in calls
+    assert "port 443 forwarded to 9443 on 10.1.0.4 127.0.0.1" in result.stdout
+    assert (tmp_path / "table").read_text().splitlines() == [loopback]
     assert not (tmp_path / "nat-rules").exists()
 
 

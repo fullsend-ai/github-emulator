@@ -19,7 +19,10 @@
 #                   certificate, readiness check) and `start` adds iptables
 #                   nat rules, in OUTPUT and PREROUTING, that DNAT TCP to this
 #                   machine's address (and CI_STACK_RAW_ADDR) on CI_STACK_PORT
-#                   to the same address on this port. So a process holding
+#                   to the same address on this port, and an OUTPUT rule that
+#                   does the same for 127.0.0.1, where curl and git send any
+#                   *.localhost name. An identical 127.0.0.1 rule that
+#                   already exists is left alone. So a process holding
 #                   port 443 cannot stop the emulator from starting. Needs
 #                   iptables, passwordless sudo and a CI_STACK_BIND that
 #                   covers that address (0.0.0.0). The rules are recorded in
@@ -343,8 +346,9 @@ check_listen_port() {
 
 # Send TCP to each address the stack answers on, port PORT, to the same
 # address on LISTEN_PORT: OUTPUT for processes on this machine, PREROUTING
-# for containers on a bridge that reach this machine's address. Each rule is
-# recorded in NAT_RULES once added, so remove_nat deletes exactly these.
+# for containers on a bridge that reach this machine's address; and
+# 127.0.0.1 in OUTPUT. Each rule is recorded in NAT_RULES once added, so
+# remove_nat deletes exactly these.
 # Sets VM_ADDR.
 add_nat() {
   remove_nat
@@ -355,6 +359,7 @@ add_nat() {
   fi
   local addrs=("$VM_ADDR") addr chain rule
   if [ -n "$RAW_ADDR" ] && [ "$RAW_ADDR" != "$VM_ADDR" ]; then addrs+=("$RAW_ADDR"); fi
+  local forwarded=("${addrs[@]}")
   # Keep any record remove_nat could not delete, so a later stop retries it.
   : >>"$NAT_RULES"
   for addr in "${addrs[@]}"; do
@@ -364,7 +369,20 @@ add_nat() {
       echo "${rule[*]}" >>"$NAT_RULES"
     done
   done
-  echo "port $PORT forwarded to $LISTEN_PORT on ${addrs[*]} (iptables nat rules in $NAT_RULES)"
+  # Loopback too: curl and git resolve any *.localhost name to 127.0.0.1
+  # themselves, without DNS. OUTPUT only, as loopback traffic never passes
+  # PREROUTING. A rule that already exists (the caller's, or one a failed
+  # stop kept in NAT_RULES) is neither added again nor recorded, so stop
+  # leaves a caller's rule in place.
+  if [ "$VM_ADDR" != 127.0.0.1 ]; then
+    forwarded+=(127.0.0.1)
+    rule=(OUTPUT -d 127.0.0.1/32 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:$LISTEN_PORT")
+    if ! sudo iptables -w -t nat -C "${rule[@]}" 2>/dev/null; then
+      sudo iptables -w -t nat -I "${rule[@]}"
+      echo "${rule[*]}" >>"$NAT_RULES"
+    fi
+  fi
+  echo "port $PORT forwarded to $LISTEN_PORT on ${forwarded[*]} (iptables nat rules in $NAT_RULES)"
 }
 
 # Delete the rules add_nat recorded. Idempotent: a rule already gone is
