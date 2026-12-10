@@ -14,6 +14,16 @@
 #                   GITHUB_EMULATOR_DEFAULT_ADMIN_TOKEN or
 #                   GITHUB_EMULATOR_ADMIN_PASSWORD is set
 #   CI_STACK_PORT   API port (default 8000)
+#   CI_STACK_LISTEN_PORT  port uvicorn binds (default CI_STACK_PORT). When it
+#                   differs, everything public stays on CI_STACK_PORT (URLs,
+#                   certificate, readiness check) and `start` adds iptables
+#                   nat rules, in OUTPUT and PREROUTING, that DNAT TCP to this
+#                   machine's address (and CI_STACK_RAW_ADDR) on CI_STACK_PORT
+#                   to the same address on this port. So a process holding
+#                   port 443 cannot stop the emulator from starting. Needs
+#                   iptables, passwordless sudo and a CI_STACK_BIND that
+#                   covers that address (0.0.0.0). The rules are recorded in
+#                   $CI_STACK_DIR/nat-rules; `stop` deletes exactly those.
 #   CI_STACK_PYTHON python with the locked dependencies installed (default
 #                   python3), e.g. a `uv sync --frozen` .venv
 #   CI_STACK_RUNNER_LABELS  labels the runner serves (default
@@ -95,6 +105,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${CI_STACK_DIR:-$ROOT/.ci-stack}"
 PORT="${CI_STACK_PORT:-8000}"
+LISTEN_PORT="${CI_STACK_LISTEN_PORT:-$PORT}"
+if [ -n "${CI_STACK_LISTEN_PORT:-}" ] && { ! [[ "$LISTEN_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$LISTEN_PORT" -gt 65535 ]; }; then
+  echo "CI_STACK_LISTEN_PORT must be a port number from 1 to 65535, got '$LISTEN_PORT'" >&2
+  exit 2
+fi
+NAT_RULES="$DIR/nat-rules"
 PY="${CI_STACK_PYTHON:-python3}"
 # The labels a runner on this host serves, from an os-release file: the
 # host's own Ubuntu release, so a job that asks for ubuntu-26.04 runs on a
@@ -164,8 +180,10 @@ case "$SCHEME:$PORT" in
 esac
 # Readiness is checked on loopback: CI_STACK_HOST may name an address this
 # machine cannot reach itself (one inside a VM), and only clients use it.
-LOCAL="$SCHEME://127.0.0.1:$PORT"
-if [ "$BIND" != 0.0.0.0 ]; then LOCAL="$SCHEME://$BIND:$PORT"; fi
+# This is the listening socket; with a differing CI_STACK_LISTEN_PORT the
+# readiness check goes through the nat rules instead (see start).
+LOCAL="$SCHEME://127.0.0.1:$LISTEN_PORT"
+if [ "$BIND" != 0.0.0.0 ]; then LOCAL="$SCHEME://$BIND:$LISTEN_PORT"; fi
 CA="$DIR/tls/ca.pem"
 
 # The site admin's token and password for this stack, never the published
@@ -221,7 +239,7 @@ live_pid() {
   [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null
 }
 
-# Whether uvicorn could bind BIND:PORT now: a test bind with SO_REUSEADDR,
+# Whether uvicorn could bind BIND:LISTEN_PORT now: a test bind with SO_REUSEADDR,
 # as uvicorn binds. Unlike an HTTP request to the port, this also sees a
 # listener on another address of this machine, which blocks 0.0.0.0, and one
 # that does not speak HTTP. Any error but "address in use" (a privileged
@@ -236,17 +254,17 @@ try:
     s.bind((host, port))
 except OSError as e:
     sys.exit(1 if e.errno == errno.EADDRINUSE else 0)
-' "$BIND" "$PORT"
+' "$BIND" "$LISTEN_PORT"
 }
 
-# The listening sockets on PORT, with their processes where ss can name them
-# (another user's only with sudo).
+# The listening sockets on LISTEN_PORT, with their processes where ss can name
+# them (another user's only with sudo).
 port_holders() {
   if ! command -v ss >/dev/null; then
-    echo "(ss is not installed; cannot list the listeners on port $PORT)"
+    echo "(ss is not installed; cannot list the listeners on port $LISTEN_PORT)"
     return 0
   fi
-  sudo -n ss -ltnp "sport = :$PORT" 2>/dev/null || ss -ltnp "sport = :$PORT" 2>/dev/null || true
+  sudo -n ss -ltnp "sport = :$LISTEN_PORT" 2>/dev/null || ss -ltnp "sport = :$LISTEN_PORT" 2>/dev/null || true
 }
 
 # What uvicorn wrote since the latest launch.
@@ -303,6 +321,65 @@ install_dnsmasq() {
   sudo apt-get -qq install -y dnsmasq-base >/dev/null
 }
 
+# This machine's own address: the source of its default route.
+vm_address() {
+  ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}'
+}
+
+# A differing CI_STACK_LISTEN_PORT needs iptables and passwordless sudo;
+# checked before start touches anything.
+check_listen_port() {
+  [ "$LISTEN_PORT" != "$PORT" ] || return 0
+  if ! command -v sudo >/dev/null || ! sudo -n true 2>/dev/null; then
+    echo "CI_STACK_LISTEN_PORT=$LISTEN_PORT differs from CI_STACK_PORT=$PORT and needs passwordless sudo for iptables" >&2
+    exit 2
+  fi
+  # iptables may be on root's PATH only (/usr/sbin).
+  if ! command -v iptables >/dev/null && ! sudo -n sh -c 'command -v iptables' >/dev/null 2>&1; then
+    echo "CI_STACK_LISTEN_PORT=$LISTEN_PORT differs from CI_STACK_PORT=$PORT and needs iptables, which is not installed" >&2
+    exit 2
+  fi
+}
+
+# Send TCP to each address the stack answers on, port PORT, to the same
+# address on LISTEN_PORT: OUTPUT for processes on this machine, PREROUTING
+# for containers on a bridge that reach this machine's address. Each rule is
+# recorded in NAT_RULES once added, so remove_nat deletes exactly these.
+# Sets VM_ADDR.
+add_nat() {
+  remove_nat
+  VM_ADDR="$(vm_address)"
+  if [ -z "$VM_ADDR" ]; then
+    echo "CI_STACK_LISTEN_PORT: could not find this machine's address" >&2
+    exit 1
+  fi
+  local addrs=("$VM_ADDR") addr chain rule
+  if [ -n "$RAW_ADDR" ] && [ "$RAW_ADDR" != "$VM_ADDR" ]; then addrs+=("$RAW_ADDR"); fi
+  : >"$NAT_RULES"
+  for addr in "${addrs[@]}"; do
+    for chain in OUTPUT PREROUTING; do
+      rule=("$chain" -d "$addr/32" -p tcp --dport "$PORT" -j DNAT --to-destination "$addr:$LISTEN_PORT")
+      sudo iptables -t nat -I "${rule[@]}"
+      echo "${rule[*]}" >>"$NAT_RULES"
+    done
+  done
+  echo "port $PORT forwarded to $LISTEN_PORT on ${addrs[*]} (iptables nat rules in $NAT_RULES)"
+}
+
+# Delete the rules add_nat recorded. Idempotent: a rule already gone is
+# skipped, and without NAT_RULES this does nothing.
+remove_nat() {
+  [ -f "$NAT_RULES" ] || return 0
+  local lines=() line rule
+  mapfile -t lines <"$NAT_RULES"
+  for line in ${lines[@]+"${lines[@]}"}; do
+    [ -n "$line" ] || continue
+    read -ra rule <<<"$line"
+    sudo iptables -t nat -D "${rule[@]}" 2>/dev/null </dev/null || true
+  done
+  rm -f "$NAT_RULES"
+}
+
 # Resolve HOST (*.localhost) to this machine's own address for every client;
 # see CI_STACK_LOCALHOST_DNS above. Idempotent.
 localhost_dns() {
@@ -316,7 +393,7 @@ localhost_dns() {
     *) echo "CI_STACK_LOCALHOST_DNS needs a CI_STACK_HOST ending in .localhost, got $HOST" >&2; exit 2 ;;
   esac
   local ip upstream
-  ip="$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
+  ip="$(vm_address)"
   if [ -z "$ip" ]; then
     echo "CI_STACK_LOCALHOST_DNS: could not find this machine's address" >&2
     exit 1
@@ -437,12 +514,13 @@ launch_emulator() {
   GITHUB_EMULATOR_RAW_CONTENT_UPSTREAM_ADDR="$(cat "$DIR/raw-upstream-addr" 2>/dev/null || true)" \
   GITHUB_EMULATOR_SSH_ENABLED=false \
   PYTHONPATH="$ROOT/src" \
-    nohup "$PY" -m uvicorn app.main:app --host "$BIND" --port "$PORT" \
+    nohup "$PY" -m uvicorn app.main:app --host "$BIND" --port "$LISTEN_PORT" \
       ${tls_args[@]+"${tls_args[@]}"} >>"$DIR/emulator.log" 2>&1 &
   echo $! >"$DIR/emulator.pid"
 }
 
 start() {
+  check_listen_port
   read_runner_env
   mkdir -p "$DIR/data" "$DIR/runner"
   # Refuse before touching any pid file: overwriting a live stack's pids
@@ -457,11 +535,11 @@ start() {
   done
   # Something else on the port would answer the readiness check for us.
   if curl -s -k -m 2 -o /dev/null "$LOCAL/api/v3"; then
-    echo "$LOCAL already answers; another server holds port $PORT" >&2
+    echo "$LOCAL already answers; another server holds port $LISTEN_PORT" >&2
     exit 1
   fi
   if ! port_free; then
-    echo "port $PORT is already in use, so the emulator cannot listen on $BIND:$PORT; listeners on port $PORT:" >&2
+    echo "port $LISTEN_PORT is already in use, so the emulator cannot listen on $BIND:$LISTEN_PORT; listeners on port $LISTEN_PORT:" >&2
     port_holders >&2
     exit 1
   fi
@@ -469,6 +547,14 @@ start() {
   # From here on, a failed start stops what it launched.
   trap stop_after_failed_start EXIT
   localhost_dns
+  # With a differing listen port, the readiness check calls the public URL on
+  # this machine's address and PORT, so a start proves the nat rules work.
+  local ready_url="$LOCAL/api/v3" ready_args=()
+  if [ "$LISTEN_PORT" != "$PORT" ]; then
+    add_nat
+    ready_url="$BASE/api/v3"
+    ready_args=(--connect-to "::$VM_ADDR:$PORT")
+  fi
   local tls_args=() curl_ca=()
   if [ "$TLS" = 1 ]; then
     make_tls
@@ -496,18 +582,18 @@ start() {
   while :; do
     if ! live_pid "$DIR/emulator.pid"; then
       if [ "$attempt" -ge "$BIND_ATTEMPTS" ] || ! bind_failed; then break; fi
-      echo "port $PORT was taken while the emulator started (launch $attempt of $BIND_ATTEMPTS); listeners on port $PORT:" >&2
+      echo "port $LISTEN_PORT was taken while the emulator started (launch $attempt of $BIND_ATTEMPTS); listeners on port $LISTEN_PORT:" >&2
       port_holders >&2
       while ! port_free && [ $(($(now_ms) - started)) -lt $((START_TIMEOUT * 1000)) ]; do sleep 0.5; done
       # Launch again only with the port free and time left: the wait above
       # also ends at the deadline, and a port freed then is too late.
       if ! port_free || [ $(($(now_ms) - started)) -ge $((START_TIMEOUT * 1000)) ]; then break; fi
       attempt=$((attempt + 1))
-      echo "port $PORT is free; launching the emulator again (launch $attempt of $BIND_ATTEMPTS)" >&2
+      echo "port $LISTEN_PORT is free; launching the emulator again (launch $attempt of $BIND_ATTEMPTS)" >&2
       launch_emulator
       continue
     fi
-    if curl -sf -m 2 ${curl_ca[@]+"${curl_ca[@]}"} "$LOCAL/api/v3" >/dev/null; then ready=1; break; fi
+    if curl -sf -m 2 ${curl_ca[@]+"${curl_ca[@]}"} ${ready_args[@]+"${ready_args[@]}"} "$ready_url" >/dev/null; then ready=1; break; fi
     if [ $(($(now_ms) - started)) -ge $((START_TIMEOUT * 1000)) ]; then break; fi
     sleep 0.5
   done
@@ -519,7 +605,7 @@ start() {
     if live_pid "$DIR/emulator.pid"; then
       echo "the emulator did not start: no answer after ${waited}s (CI_STACK_START_TIMEOUT=$START_TIMEOUT); last lines of $DIR/emulator.log:" >&2
     elif bind_failed; then
-      echo "the emulator did not start: port $PORT stayed in use after $attempt launch(es) in ${waited}s, so it could not listen on $BIND:$PORT; listeners on port $PORT:" >&2
+      echo "the emulator did not start: port $LISTEN_PORT stayed in use after $attempt launch(es) in ${waited}s, so it could not listen on $BIND:$LISTEN_PORT; listeners on port $LISTEN_PORT:" >&2
       port_holders >&2
       echo "last lines of $DIR/emulator.log:" >&2
     else
@@ -680,6 +766,7 @@ stop() {
     sleep 0.5
   done
   pkill -9 -f "$DIR/runner-" 2>/dev/null || true
+  remove_nat
 }
 
 # Print each process's peak resident memory (VmHWM) and CPU seconds so far,

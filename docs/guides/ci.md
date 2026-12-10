@@ -27,7 +27,9 @@ wraps `ci-stack.sh` for the common case.
   runner is the Linux x64 build.
 - Python 3.11 or later, and `uv` to export the locked dependencies.
 - `curl`, `git`, `jq` and `openssl`.
-- `sudo` only for `CI_STACK_SYSTEM_TRUST=1` and `CI_STACK_LOCALHOST_DNS=1`.
+- `sudo` only for `CI_STACK_SYSTEM_TRUST=1`, `CI_STACK_LOCALHOST_DNS=1` and a
+  `CI_STACK_LISTEN_PORT` that differs from `CI_STACK_PORT` (which also needs
+  `iptables`).
 
 ## Start the stack and run a workflow
 
@@ -110,6 +112,7 @@ All settings are optional environment variables for `scripts/ci-stack.sh`.
 |---|---|---|
 | `CI_STACK_DIR` | `.ci-stack` in the checkout | State directory: SQLite file, git repositories, logs, pid files, `admin-token` and `admin-password`. |
 | `CI_STACK_PORT` | `8000` | API port. |
+| `CI_STACK_LISTEN_PORT` | `CI_STACK_PORT` | Port the emulator process binds. When it differs from `CI_STACK_PORT`, iptables rules forward `CI_STACK_PORT` to it; see [Serve port 443 from another port](#serve-port-443-from-another-port). |
 | `CI_STACK_PYTHON` | `python3` | Python with the locked dependencies installed. |
 | `CI_STACK_START_TIMEOUT` | `120` | Seconds `start` waits for the emulator to answer. It stops waiting sooner if the emulator process exits, unless another process took the port during startup: then it waits within this time for the port to be free and launches the emulator again, up to 3 launches in all. |
 | `CI_STACK_RUNNERS` | `1` | Runner processes, that is, jobs that run at once. |
@@ -141,6 +144,38 @@ CI_STACK_RUNNER_KIND=upstream CI_STACK_PORT=443 CI_STACK_TLS=1 \
 EMU=https://ghemu.localhost:443 EMU_CA="$CI_STACK_DIR/tls/ca.pem" \
   scripts/ci-workflow-smoke.sh
 ```
+
+### Serve port 443 from another port
+
+On some runners another process holds a port-443 socket, and the emulator
+exits at startup with `[Errno 98] error while attempting to bind on address
+('0.0.0.0', 443): address already in use`. Set `CI_STACK_LISTEN_PORT` to have
+the emulator bind another port, while clients still use port 443:
+
+```bash
+CI_STACK_TLS=1 CI_STACK_HOST=ghemu.localhost CI_STACK_PORT=443 \
+  CI_STACK_LISTEN_PORT=8443 CI_STACK_BIND=0.0.0.0 CI_STACK_LOCALHOST_DNS=1 \
+  scripts/ci-stack.sh start
+```
+
+Only the listening socket moves. The base URL, the certificate, the DNS
+answers, the runners and the readiness check all stay on `CI_STACK_PORT`.
+`start` adds iptables `nat` rules that send TCP to this VM's address, port
+`CI_STACK_PORT`, to the same address on `CI_STACK_LISTEN_PORT`. With
+`CI_STACK_RAW_ADDR` it adds the same rules for that address. The rules go in
+`OUTPUT`, for processes on the VM, and in `PREROUTING`, for containers on a
+bridge that reach the VM's address. `start` checks readiness on that address
+and port `CI_STACK_PORT`, so a start that succeeds proves the rules work.
+Loopback (`127.0.0.1:443`) is not forwarded.
+
+The pre-start port check and the bind-failure messages and retries name
+`CI_STACK_LISTEN_PORT`, the port the emulator binds, not `CI_STACK_PORT`.
+
+It needs `iptables`, passwordless `sudo` and a `CI_STACK_BIND` that covers the
+VM's address, such as `0.0.0.0`. `start` records the rules in
+`$CI_STACK_DIR/nat-rules`, and `stop` deletes exactly those, also after a
+failed start. With `CI_STACK_LISTEN_PORT` unset or equal to `CI_STACK_PORT`,
+`start` adds no rules.
 
 ## Seed GitHub Apps
 
@@ -177,9 +212,11 @@ scripts/ci-seed-mint-apps.py token http://127.0.0.1:8000 "$TOKEN" my-org e2e
 |---|---|---|
 | `a stack is already running in /tmp/ci-stack (emulator pid 995); run 'scripts/ci-stack.sh stop' first` | A stack started from this `CI_STACK_DIR` is still running. | Run `scripts/ci-stack.sh stop`, or use another `CI_STACK_DIR` and `CI_STACK_PORT`. |
 | `http://127.0.0.1:8000 already answers; another server holds port 8000` | Another server holds the port, for example a stack from another `CI_STACK_DIR`. | Stop that server, or set another `CI_STACK_PORT`. |
-| `port 443 is already in use, so the emulator cannot listen on 0.0.0.0:443; listeners on port 443:` | Another process listens on the port before `start`. It may not answer HTTP, or it may listen on another address of this machine, for example `10.254.0.1:443`, which still blocks `0.0.0.0:443`. The `ss -ltnp` lines that follow name it when `ss` can see it (another user's process needs passwordless `sudo`). | Stop that process, or set another `CI_STACK_PORT`. |
-| `port 443 was taken while the emulator started (launch 1 of 3); listeners on port 443:` | uvicorn binds the port only after the app's startup, and another process took the port in those seconds. `start` waits, within `CI_STACK_START_TIMEOUT`, for the port to be free and launches the emulator again, up to 3 launches in all. | Nothing if the next launch is ready. If this recurs, the `ss` lines name the process that took the port. |
-| `the emulator did not start: port 443 stayed in use after 3 launch(es) in 20.4s, so it could not listen on 0.0.0.0:443; listeners on port 443:` | Every launch failed to bind, or the port was still in use when `CI_STACK_START_TIMEOUT` ran out. The listeners and the log lines follow. | As above: stop the process the `ss` lines name, or set another `CI_STACK_PORT`. |
+| `port 443 is already in use, so the emulator cannot listen on 0.0.0.0:443; listeners on port 443:` | Another process listens on the listen port (`CI_STACK_LISTEN_PORT`, default `CI_STACK_PORT`) before `start`. It may not answer HTTP, or it may listen on another address of this machine, for example `10.254.0.1:443`, which still blocks `0.0.0.0:443`. The `ss -ltnp` lines that follow name it when `ss` can see it (another user's process needs passwordless `sudo`). | Stop that process, or set another `CI_STACK_LISTEN_PORT` (or `CI_STACK_PORT` if the two are equal). |
+| `port 443 was taken while the emulator started (launch 1 of 3); listeners on port 443:` | uvicorn binds the listen port only after the app's startup, and another process took the port in those seconds. `start` waits, within `CI_STACK_START_TIMEOUT`, for the listen port to be free and launches the emulator again, up to 3 launches in all. | Nothing if the next launch is ready. If this recurs, the `ss` lines name the process that took the port. |
+| `the emulator did not start: port 443 stayed in use after 3 launch(es) in 20.4s, so it could not listen on 0.0.0.0:443; listeners on port 443:` | Every launch failed to bind, or the port was still in use when `CI_STACK_START_TIMEOUT` ran out. The listeners and the log lines follow. | As above: stop the process the `ss` lines name, or set another `CI_STACK_LISTEN_PORT`. |
+| `CI_STACK_LISTEN_PORT must be a port number from 1 to 65535, got 'abc'` | `CI_STACK_LISTEN_PORT` is not a port number. | Set a number from 1 to 65535 without leading zeros, or unset it. |
+| `CI_STACK_LISTEN_PORT=8443 differs from CI_STACK_PORT=443 and needs passwordless sudo for iptables` (or `needs iptables, which is not installed`) | A differing listen port adds iptables rules with `sudo`. | Install `iptables` and allow passwordless `sudo`, or unset `CI_STACK_LISTEN_PORT`. |
 | `CI_STACK_HOST must be a lower-case host name or IPv4 address, got 'Bad_Host'` | `CI_STACK_HOST` has upper-case letters, underscores, a scheme or a port. | Set a bare lower-case name or IPv4 address, for example `ghemu.localhost`. |
 | `the emulator did not start: it exited after 2.4s; last lines of /tmp/ci-stack/emulator.log:` | The emulator process exited before it answered. The log lines follow. | Read the log lines. A missing module means `CI_STACK_PYTHON` lacks the locked dependencies (step 1). |
 | `the emulator did not start: no answer after 120.3s (CI_STACK_START_TIMEOUT=120); last lines of /tmp/ci-stack/emulator.log:` | The emulator was still starting when `CI_STACK_START_TIMEOUT` ran out. The log lines follow. | Each `Startup:` line in the log gives the time of one startup phase (app import, database init, admin user seed, SSH server). If the log stops before `GitHub Emulator started`, the machine may be busy; raise `CI_STACK_START_TIMEOUT`. |
