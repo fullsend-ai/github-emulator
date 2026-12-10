@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 STUB_PYTHON = """#!/usr/bin/env bash
+if [ "$1" = -c ]; then exec "$STUB_PY" "$@"; fi
 if [ "$1" = -m ] && [ "$2" = uvicorn ]; then
   port=
   while [ $# -gt 0 ]; do
@@ -189,6 +190,22 @@ def test_the_port_check_before_start_checks_the_listen_port(stack, tmp_path):
 
     assert result.returncode == 1
     assert f"another server holds port {listen}" in result.stderr
+    assert stack.calls() == []
+
+
+def test_the_bind_check_names_the_listen_port_not_the_public_port(stack):
+    """#147's pre-start port_free test-bind targets CI_STACK_LISTEN_PORT."""
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        listen = str(holder.getsockname()[1])
+        # A listener that does not speak HTTP: only the test-bind sees it.
+        result = stack.run("start", CI_STACK_LISTEN_PORT=listen)
+
+    assert result.returncode == 1
+    assert f"port {listen} is already in use, so the emulator cannot listen on 127.0.0.1:{listen}" in result.stderr
+    assert f"listeners on port {listen}:" in result.stderr
+    assert f"port {stack.port} is already in use" not in result.stderr
     assert stack.calls() == []
 
 
