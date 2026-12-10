@@ -27,7 +27,10 @@
 #                   0.0.0.0 with a non-loopback CI_STACK_HOST)
 #   CI_STACK_START_TIMEOUT  seconds `start` waits for the emulator to answer
 #                   (default 120). It stops waiting sooner if the emulator
-#                   process exits.
+#                   process exits. If another process takes the port while
+#                   the emulator starts (uvicorn binds only after the app's
+#                   startup), `start` waits within this time for the port to
+#                   be free and launches it again, up to 3 launches in all.
 #   CI_STACK_RUNNERS  runner processes, i.e. jobs that run at once (default 1)
 #   CI_STACK_RUNNER_KIND  python (src/runners/emulator/runner.py, default) or
 #                   upstream (the real actions/runner, Linux x64)
@@ -218,6 +221,48 @@ live_pid() {
   [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null
 }
 
+# Whether uvicorn could bind BIND:PORT now: a test bind with SO_REUSEADDR,
+# as uvicorn binds. Unlike an HTTP request to the port, this also sees a
+# listener on another address of this machine, which blocks 0.0.0.0, and one
+# that does not speak HTTP. Any error but "address in use" (a privileged
+# port, an address this machine lacks) is left for uvicorn to report.
+port_free() {
+  "$PY" -c '
+import errno, socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind((host, port))
+except OSError as e:
+    sys.exit(1 if e.errno == errno.EADDRINUSE else 0)
+' "$BIND" "$PORT"
+}
+
+# The listening sockets on PORT, with their processes where ss can name them
+# (another user's only with sudo).
+port_holders() {
+  if ! command -v ss >/dev/null; then
+    echo "(ss is not installed; cannot list the listeners on port $PORT)"
+    return 0
+  fi
+  sudo -n ss -ltnp "sport = :$PORT" 2>/dev/null || ss -ltnp "sport = :$PORT" 2>/dev/null || true
+}
+
+# What uvicorn wrote since the latest launch.
+log_since_launch() {
+  tail -c +"$((LOG_OFFSET + 1))" "$DIR/emulator.log"
+}
+
+# uvicorn's "[Errno 98] error while attempting to bind on address ...:
+# address already in use", from the latest launch. Only that errno: the
+# "error while attempting to bind" wrapper is printed for every bind error,
+# and a refused port (EACCES) or an address this machine lacks
+# (EADDRNOTAVAIL) would not be fixed by launching again.
+bind_failed() {
+  log_since_launch | grep -qi 'address already in use'
+}
+
 # A throwaway CA and a server certificate for HOST and loopback.
 make_tls() {
   local t="$DIR/tls" san
@@ -371,6 +416,32 @@ read_runner_env() {
   done <<<"${CI_STACK_RUNNER_ENV:-}"
 }
 
+# Launches of the emulator that `start` makes when another process takes the
+# port while uvicorn starts.
+BIND_ATTEMPTS=3
+
+# Launch uvicorn in the background, appending to emulator.log so a launch
+# that failed keeps its lines. Uses start's tls_args.
+LOG_OFFSET=0
+launch_emulator() {
+  if [ -s "$DIR/emulator.log" ]; then
+    echo "--- ci-stack.sh: launching the emulator again ---" >>"$DIR/emulator.log"
+  fi
+  LOG_OFFSET="$(wc -c <"$DIR/emulator.log")"
+  GITHUB_EMULATOR_SECRET_KEY="$GITHUB_EMULATOR_SECRET_KEY" \
+  GITHUB_EMULATOR_APP_JWT_PERMISSIVE="${GITHUB_EMULATOR_APP_JWT_PERMISSIVE:-false}" \
+  GITHUB_EMULATOR_DATA_DIR="$DIR/data" \
+  GITHUB_EMULATOR_DATABASE_URL="sqlite+aiosqlite:///$DIR/data/github_emulator.db" \
+  GITHUB_EMULATOR_BASE_URL="$BASE" \
+  GITHUB_EMULATOR_HOSTNAME="$HOST" \
+  GITHUB_EMULATOR_RAW_CONTENT_UPSTREAM_ADDR="$(cat "$DIR/raw-upstream-addr" 2>/dev/null || true)" \
+  GITHUB_EMULATOR_SSH_ENABLED=false \
+  PYTHONPATH="$ROOT/src" \
+    nohup "$PY" -m uvicorn app.main:app --host "$BIND" --port "$PORT" \
+      ${tls_args[@]+"${tls_args[@]}"} >>"$DIR/emulator.log" 2>&1 &
+  echo $! >"$DIR/emulator.pid"
+}
+
 start() {
   read_runner_env
   mkdir -p "$DIR/data" "$DIR/runner"
@@ -389,6 +460,11 @@ start() {
     echo "$LOCAL already answers; another server holds port $PORT" >&2
     exit 1
   fi
+  if ! port_free; then
+    echo "port $PORT is already in use, so the emulator cannot listen on $BIND:$PORT; listeners on port $PORT:" >&2
+    port_holders >&2
+    exit 1
+  fi
   admin_credentials
   # From here on, a failed start stops what it launched.
   trap stop_after_failed_start EXIT
@@ -400,28 +476,37 @@ start() {
     curl_ca=(--cacert "$CA")
   fi
   # Job tokens and sessions are signed with SECRET_KEY, so never run on the
-  # published default; and App JWTs are verified, not just decoded.
-  GITHUB_EMULATOR_SECRET_KEY="${GITHUB_EMULATOR_SECRET_KEY:-$(openssl rand -hex 32)}" \
-  GITHUB_EMULATOR_APP_JWT_PERMISSIVE="${GITHUB_EMULATOR_APP_JWT_PERMISSIVE:-false}" \
-  GITHUB_EMULATOR_DATA_DIR="$DIR/data" \
-  GITHUB_EMULATOR_DATABASE_URL="sqlite+aiosqlite:///$DIR/data/github_emulator.db" \
-  GITHUB_EMULATOR_BASE_URL="$BASE" \
-  GITHUB_EMULATOR_HOSTNAME="$HOST" \
-  GITHUB_EMULATOR_RAW_CONTENT_UPSTREAM_ADDR="$(cat "$DIR/raw-upstream-addr" 2>/dev/null || true)" \
-  GITHUB_EMULATOR_SSH_ENABLED=false \
-  PYTHONPATH="$ROOT/src" \
-    nohup "$PY" -m uvicorn app.main:app --host "$BIND" --port "$PORT" \
-      ${tls_args[@]+"${tls_args[@]}"} >"$DIR/emulator.log" 2>&1 &
-  echo $! >"$DIR/emulator.pid"
+  # published default; and App JWTs are verified, not just decoded. One key
+  # for every launch below.
+  if [ -z "${GITHUB_EMULATOR_SECRET_KEY:-}" ]; then
+    GITHUB_EMULATOR_SECRET_KEY="$(openssl rand -hex 32)"
+  fi
+  : >"$DIR/emulator.log"
+  launch_emulator
 
   # Ready when this emulator answers: it must still be alive, so a server
   # that failed to bind cannot pass on another one's answer. Wait until a
   # deadline, not for a number of attempts: while uvicorn is still starting,
   # curl is refused at once, so the attempts measured little but the sleeps.
-  local ready=0 started waited
+  # uvicorn binds only after the app's startup, so another process can take
+  # the port in the meantime. Then wait for the port to be free and launch
+  # again, at most BIND_ATTEMPTS launches in all, all within the deadline.
+  local ready=0 started waited attempt=1
   started="$(now_ms)"
   while :; do
-    if ! live_pid "$DIR/emulator.pid"; then break; fi
+    if ! live_pid "$DIR/emulator.pid"; then
+      if [ "$attempt" -ge "$BIND_ATTEMPTS" ] || ! bind_failed; then break; fi
+      echo "port $PORT was taken while the emulator started (launch $attempt of $BIND_ATTEMPTS); listeners on port $PORT:" >&2
+      port_holders >&2
+      while ! port_free && [ $(($(now_ms) - started)) -lt $((START_TIMEOUT * 1000)) ]; do sleep 0.5; done
+      # Launch again only with the port free and time left: the wait above
+      # also ends at the deadline, and a port freed then is too late.
+      if ! port_free || [ $(($(now_ms) - started)) -ge $((START_TIMEOUT * 1000)) ]; then break; fi
+      attempt=$((attempt + 1))
+      echo "port $PORT is free; launching the emulator again (launch $attempt of $BIND_ATTEMPTS)" >&2
+      launch_emulator
+      continue
+    fi
     if curl -sf -m 2 ${curl_ca[@]+"${curl_ca[@]}"} "$LOCAL/api/v3" >/dev/null; then ready=1; break; fi
     if [ $(($(now_ms) - started)) -ge $((START_TIMEOUT * 1000)) ]; then break; fi
     sleep 0.5
@@ -433,6 +518,10 @@ start() {
   if [ "$ready" != 1 ] || ! live_pid "$DIR/emulator.pid"; then
     if live_pid "$DIR/emulator.pid"; then
       echo "the emulator did not start: no answer after ${waited}s (CI_STACK_START_TIMEOUT=$START_TIMEOUT); last lines of $DIR/emulator.log:" >&2
+    elif bind_failed; then
+      echo "the emulator did not start: port $PORT stayed in use after $attempt launch(es) in ${waited}s, so it could not listen on $BIND:$PORT; listeners on port $PORT:" >&2
+      port_holders >&2
+      echo "last lines of $DIR/emulator.log:" >&2
     else
       echo "the emulator did not start: it exited after ${waited}s; last lines of $DIR/emulator.log:" >&2
     fi
