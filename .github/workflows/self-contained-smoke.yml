@@ -239,6 +239,11 @@ jobs:
           # The same, with the host name resolving to the VM's own address
           # rather than loopback, so a sandbox supervisor can reach it too.
           - {name: upstream-tls-vm-ip, kind: upstream, port: "443", tls: "1", host: ghemu.localhost, localhost_dns: "1", dns_extra: "gw.ghemu.localhost=10.254.0.1"}
+          # The same, on a differing listen port: uvicorn binds 9443 and the
+          # nat rules send 443 there for this VM's address and 127.0.0.1
+          # (#153), where curl and git send any *.localhost name themselves
+          # without DNS (#152).
+          - {name: upstream-tls-listen-port, kind: upstream, port: "443", tls: "1", host: ghemu.localhost, localhost_dns: "1", listen_port: "9443"}
     env:
       CI_STACK_PYTHON: /tmp/emu-venv/bin/python
       CI_STACK_DIR: /tmp/ci-stack
@@ -250,6 +255,7 @@ jobs:
       CI_STACK_SYSTEM_TRUST: ${{ matrix.tls }}
       CI_STACK_LOCALHOST_DNS: ${{ matrix.localhost_dns || '0' }}
       CI_STACK_DNS_EXTRA: ${{ matrix.dns_extra || '' }}
+      CI_STACK_LISTEN_PORT: ${{ matrix.listen_port || '' }}
       # Read-only job token, so resolving public actions does not share the
       # anonymous API limit.
       GITHUB_EMULATOR_ACTIONS_UPSTREAM_TOKEN: ${{ github.token }}
@@ -281,6 +287,25 @@ jobs:
           start=$(date +%s.%N)
           scripts/ci-stack.sh start
           echo "start_seconds=$(echo "$(date +%s.%N) - $start" | bc)" >> "$GITHUB_ENV"
+      - name: Verify the loopback NAT path (listen port differs from the port)
+        if: matrix.listen_port != ''
+        run: |
+          # curl resolves any *.localhost name to 127.0.0.1 itself (RFC 6761),
+          # without DNS, so this call - with no --connect-to - exercises the
+          # loopback DNAT rule from #153; it is also what start's own runner
+          # registration curl does, which is what #152 broke.
+          curl -fsS --cacert "$CI_STACK_DIR/tls/ca.pem" "$EMU/api/v3" >/dev/null
+          # For the log: which loopback family curl tries first.
+          curl -v --cacert "$CI_STACK_DIR/tls/ca.pem" -o /dev/null -s "$EMU/api/v3" 2>&1 | grep Trying || true
+          # The loopback rule exists. Tolerant match: the runner's nf_tables
+          # iptables normalizes rules ('-p tcp -m tcp --dport'), which a
+          # literal-text grep misses (measured on Ubuntu 24.04, iptables
+          # v1.8.10).
+          sudo iptables -w -t nat -S \
+            | grep -- '-d 127.0.0.1/32' \
+            | grep -F -- "--dport $CI_STACK_PORT -j DNAT --to-destination 127.0.0.1:$CI_STACK_LISTEN_PORT" \
+            | tee -a "$GITHUB_STEP_SUMMARY" | grep -q . \
+            || { echo "::error::loopback DNAT rule for 127.0.0.1:$CI_STACK_PORT missing"; exit 1; }
       - name: Check every client resolves the host to the VM address
         if: matrix.localhost_dns == '1'
         run: |
@@ -359,6 +384,14 @@ jobs:
       - name: Restart on the same state directory
         run: |
           scripts/ci-stack.sh stop
+          if [ -n "$CI_STACK_LISTEN_PORT" ]; then
+            # After stop, no nat rule to the listen port remains and stop
+            # consumed its records (#154).
+            if sudo iptables -w -t nat -S | grep -E -- "--to-destination .*:$CI_STACK_LISTEN_PORT( |$)"; then
+              echo "::error::a DNAT rule to the listen port survived stop"; exit 1
+            fi
+            [ ! -f "$CI_STACK_DIR/nat-rules" ] || { echo "::error::nat-rules survived stop"; exit 1; }
+          fi
           scripts/ci-stack.sh start
           scripts/ci-workflow-smoke.sh
       - name: Stop the stack
