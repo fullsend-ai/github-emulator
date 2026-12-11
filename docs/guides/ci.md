@@ -164,15 +164,21 @@ answers, the runners and the readiness check all stay on `CI_STACK_PORT`.
 `CI_STACK_PORT`, to the same address on `CI_STACK_LISTEN_PORT`. With
 `CI_STACK_RAW_ADDR` it adds the same rules for that address. The rules go in
 `OUTPUT`, for processes on the VM, and in `PREROUTING`, for containers on a
-bridge that reach the VM's address. `start` checks readiness on that address
-and port `CI_STACK_PORT`, so a start that succeeds proves the rules work.
-Loopback (`127.0.0.1:443`) is not forwarded.
+bridge that reach the VM's address. `start` also adds an `OUTPUT` rule that
+sends `127.0.0.1`, port `CI_STACK_PORT`, to `127.0.0.1` on
+`CI_STACK_LISTEN_PORT`: curl and git resolve any `*.localhost` name to
+`127.0.0.1` themselves, without DNS, so `https://ghemu.localhost/...` from
+them goes to `127.0.0.1:443`. Loopback traffic does not pass `PREROUTING`. If
+an identical `127.0.0.1` rule already exists, for example one the caller
+added, `start` does not add it again and `stop` leaves it in place. `start`
+checks readiness on the VM's address and port `CI_STACK_PORT`, so a start
+that succeeds proves the rules work.
 
 The pre-start port check and the bind-failure messages and retries name
 `CI_STACK_LISTEN_PORT`, the port the emulator binds, not `CI_STACK_PORT`.
 
 It needs `iptables`, passwordless `sudo` and a `CI_STACK_BIND` that covers the
-VM's address, such as `0.0.0.0`. `start` records the rules in
+VM's address and `127.0.0.1`, such as `0.0.0.0`. `start` records the rules in
 `$CI_STACK_DIR/nat-rules`, and `stop` deletes exactly those, also after a
 failed start. With `CI_STACK_LISTEN_PORT` unset or equal to `CI_STACK_PORT`,
 `start` adds no rules.
