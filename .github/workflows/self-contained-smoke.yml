@@ -302,6 +302,7 @@ jobs:
           # literal-text grep misses (measured on Ubuntu 24.04, iptables
           # v1.8.10).
           sudo iptables -w -t nat -S \
+            | grep -- '^-A OUTPUT ' \
             | grep -- '-d 127.0.0.1/32' \
             | grep -F -- "--dport $CI_STACK_PORT -j DNAT --to-destination 127.0.0.1:$CI_STACK_LISTEN_PORT" \
             | tee -a "$GITHUB_STEP_SUMMARY" | grep -q . \
@@ -386,8 +387,11 @@ jobs:
           scripts/ci-stack.sh stop
           if [ -n "$CI_STACK_LISTEN_PORT" ]; then
             # After stop, no nat rule to the listen port remains and stop
-            # consumed its records (#154).
-            if sudo iptables -w -t nat -S | grep -E -- "--to-destination .*:$CI_STACK_LISTEN_PORT( |$)"; then
+            # consumed its records (#154). Prove the table was read: a
+            # failed listing must fail the step, not pass it silently.
+            nat="$(sudo iptables -w -t nat -S)" \
+              || { echo "::error::could not read the nat table after stop"; exit 1; }
+            if printf '%s\n' "$nat" | grep -E -- "--to-destination .*:$CI_STACK_LISTEN_PORT( |$)"; then
               echo "::error::a DNAT rule to the listen port survived stop"; exit 1
             fi
             [ ! -f "$CI_STACK_DIR/nat-rules" ] || { echo "::error::nat-rules survived stop"; exit 1; }
