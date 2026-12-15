@@ -11,6 +11,7 @@ call, the archive proxy, and the one refusal left (container actions).
 
 import base64
 import json
+import logging
 
 import pytest
 from sqlalchemy import select
@@ -269,6 +270,59 @@ async def test_an_unknown_action_is_unresolvable_not_retried(
 
 
 @pytest.mark.asyncio
+async def test_an_upstream_failure_is_logged_with_its_reason(
+    client, uses_workflow, test_token, monkeypatch, caplog
+):
+    """A 502 leaves its cause in the emulator's log, not only in the body."""
+    body = await _claim_job(client, test_token)
+    job_token = body["variables"]["system.github.token"]["Value"]
+
+    async def fake_resolve(name, ref):
+        raise UpstreamActionError(f"resolving {name}@{ref} failed: 503 from upstream")
+    monkeypatch.setattr(dt, "resolve_action_sha", fake_resolve)
+
+    with caplog.at_level(logging.WARNING, logger="github_emulator.runner_broker"):
+        resp = await client.post(
+            f"/_apis/distributedtask/hubs/Build/plans/{body['plan']['planId']}/actionsdownloadinfo",
+            json={"actions": [{"nameWithOwner": "actions/checkout", "ref": "v4"}]},
+            headers={"Authorization": f"Bearer {job_token}"},
+        )
+    assert resp.status_code == 502
+    assert resp.json()["typeKey"] == "DistributedTaskException"
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.name == "github_emulator.runner_broker" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "actions/checkout@v4" in warnings[0]
+    assert "503 from upstream" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_action_is_not_logged_as_a_warning(
+    client, uses_workflow, test_token, monkeypatch, caplog
+):
+    body = await _claim_job(client, test_token)
+    job_token = body["variables"]["system.github.token"]["Value"]
+
+    async def fake_resolve(name, ref):
+        raise UpstreamActionError(f"{name}@{ref} does not exist upstream", not_found=True)
+    monkeypatch.setattr(dt, "resolve_action_sha", fake_resolve)
+
+    with caplog.at_level(logging.WARNING, logger="github_emulator.runner_broker"):
+        resp = await client.post(
+            f"/_apis/distributedtask/hubs/Build/plans/{body['plan']['planId']}/actionsdownloadinfo",
+            json={"actions": [{"nameWithOwner": "nobody/nothing", "ref": "v9"}]},
+            headers={"Authorization": f"Bearer {job_token}"},
+        )
+    assert resp.status_code == 404
+    assert not [
+        r for r in caplog.records
+        if r.name == "github_emulator.runner_broker" and r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.asyncio
 async def test_archive_is_served_to_the_job_with_basic_auth(
     client, uses_workflow, test_token, monkeypatch, tmp_path
 ):
@@ -291,6 +345,33 @@ async def test_archive_is_served_to_the_job_with_basic_auth(
     assert resp.status_code == 200, resp.text
     assert resp.content == archive.read_bytes()
     assert resp.headers["content-type"] == "application/gzip"
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_archive_failure_is_logged_with_its_reason(
+    client, uses_workflow, test_token, monkeypatch, caplog
+):
+    body = await _claim_job(client, test_token)
+    job_token = body["variables"]["system.github.token"]["Value"]
+
+    async def fake_fetch(name, sha, fmt):
+        raise UpstreamActionError(f"fetching {name}@{sha} failed: 502 from upstream")
+    monkeypatch.setattr(dt, "fetch_action_archive", fake_fetch)
+
+    basic = base64.b64encode(f"x-access-token:{job_token}".encode()).decode()
+    with caplog.at_level(logging.WARNING, logger="github_emulator.runner_broker"):
+        resp = await client.get(
+            f"/_apis/distributedtask/actions/archives/actions/checkout/{SHA}/archive.tar.gz",
+            headers={"Authorization": f"Basic {basic}"},
+        )
+    assert resp.status_code == 502
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.name == "github_emulator.runner_broker" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert f"actions/checkout@{SHA}" in warnings[0]
+    assert "502 from upstream" in warnings[0]
 
 
 @pytest.mark.asyncio

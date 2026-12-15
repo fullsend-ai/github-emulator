@@ -2166,6 +2166,9 @@ async def dt_resolve_action_download_info(
                     return _wrapped_exception(
                         404, "UnresolvableActionDownloadInfoException", str(exc)
                     )
+                logger.warning(
+                    "Resolving action %s@%s upstream failed; answering 502: %s", name, ref, exc,
+                )
                 return _wrapped_exception(502, "DistributedTaskException", str(exc))
         archive = f"{base}/_apis/distributedtask/actions/archives/{name}/{sha}/archive"
         resolved[f"{name}@{ref}"] = {
@@ -2237,6 +2240,11 @@ async def dt_action_archive(
         else:
             path = await fetch_action_archive(name, sha, fmt)
     except UpstreamActionError as exc:
+        if not exc.not_found:
+            logger.warning(
+                "Fetching action archive %s@%s (%s) upstream failed; answering 502: %s",
+                name, sha, fmt, exc,
+            )
         raise HTTPException(status_code=404 if exc.not_found else 502, detail=str(exc)) from exc
     media = "application/gzip" if fmt == "tar.gz" else "application/zip"
     return FileResponse(path, media_type=media, filename=f"{repo}-{sha[:7]}.{fmt}")
