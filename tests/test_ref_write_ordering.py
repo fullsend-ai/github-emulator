@@ -373,3 +373,64 @@ async def test_aliased_update_refs_on_two_repositories_do_not_deadlock(client, t
         assert "errors" not in response.json(), response.text
     assert await _head(client, test_token, "order-deadlock-a", "one") == head_a
     assert await _head(client, test_token, "order-deadlock-b", "two") == head_b
+
+
+@pytest.mark.asyncio
+async def test_mixed_create_commit_and_update_refs_on_two_repositories_do_not_deadlock(
+    client, test_token, monkeypatch
+):
+    """Two requests each commit to one repository with createCommitOnBranch,
+    then update the other's refs with updateRefs, in opposite orders: the
+    commit's lock is released when its field is done, as updateRefs' is, so
+    neither request holds one repository's lock while waiting for the
+    other's."""
+    from app.services import branch_service
+    from tests.test_create_commit_on_branch import _input
+    from tests.test_update_refs_graphql import _head
+    from tests.test_update_refs_graphql import _repo as _graphql_repo
+
+    node_a, head_a = await _graphql_repo(client, test_token, "mixed-deadlock-a")
+    node_b, head_b = await _graphql_repo(client, test_token, "mixed-deadlock-b")
+
+    # Pause the first commit's branch record (inside its field) until released.
+    paused, release = asyncio.Event(), asyncio.Event()
+    real = branch_service.record_moved_branch
+
+    async def paused_record(*args, **kwargs):
+        if not paused.is_set():
+            paused.set()
+            await release.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(branch_service, "record_moved_branch", paused_record)
+
+    def request(commit_to, commit_head, path, refs_of, refs_head, ref):
+        query = (
+            "mutation($c: CreateCommitOnBranchInput!) { "
+            "commit: createCommitOnBranch(input: $c) { commit { oid } } "
+            f'refs: updateRefs(input: {{repositoryId: "{refs_of}", refUpdates: '
+            f'[{{name: "{ref}", beforeOid: "{ZERO}", afterOid: "{refs_head}", force: false}}]}}) '
+            "{ clientMutationId } }"
+        )
+        variables = {"c": _input(commit_to, commit_head, additions=[(path, b"x\n")])["input"]}
+        return client.post("/api/graphql", json={"query": query, "variables": variables},
+                           headers=auth_headers(test_token))
+
+    # Request one pauses inside its commit to repository a, holding a's lock.
+    one = asyncio.create_task(request("mixed-deadlock-a", head_a, "one.txt", node_b, head_b, "refs/heads/one"))
+    await paused.wait()
+    # Request two commits to repository b, then its updateRefs waits for a's lock.
+    two = asyncio.create_task(request("mixed-deadlock-b", head_b, "two.txt", node_a, head_a, "refs/heads/two"))
+    await asyncio.sleep(0.3)
+    release.set()
+
+    responses = await asyncio.wait_for(asyncio.gather(one, two), timeout=15)
+    oids = []
+    for response in responses:
+        assert response.status_code == 200, response.text
+        assert "errors" not in response.json(), response.text
+        oids.append(response.json()["data"]["commit"]["commit"]["oid"])
+    assert await _head(client, test_token, "mixed-deadlock-a", "main") == oids[0]
+    assert await _head(client, test_token, "mixed-deadlock-b", "main") == oids[1]
+    assert await _head(client, test_token, "mixed-deadlock-b", "one") == head_b
+    assert await _head(client, test_token, "mixed-deadlock-a", "two") == head_a

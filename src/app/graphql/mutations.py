@@ -1690,10 +1690,6 @@ class Mutation:
                 f"{current_user.login} does not have the correct permissions to execute `CreateCommitOnBranch`",
             )
 
-        from app.services.repository_lock import hold_repository_lock
-
-        # One ref write to this repository at a time, until the response is sent.
-        await hold_repository_lock(repo.id)
         changes = input.file_changes or FileChanges()
         additions: list[tuple[str, bytes]] = []
         for addition in changes.additions or []:
@@ -1706,32 +1702,41 @@ class Mutation:
         if input.message.body:
             message += "\n\n" + input.message.body
 
-        try:
-            oid = await commit_files(
-                repo.disk_path,
-                branch,
-                input.expected_head_oid,
-                additions,
-                deletions,
-                message,
-                author=(current_user.name or current_user.login,
-                        current_user.email or f"{current_user.login}@users.noreply.github.com"),
-                committer=("GitHub", "noreply@github.com"),
-            )
-        except StaleBranchError as exc:
-            if exc.actual is None:
-                raise _typed_error(
-                    "NOT_FOUND", f"Could not resolve to a Ref with the name 'refs/heads/{branch}'."
-                ) from None
-            raise _typed_error(
-                "STALE_DATA",
-                f'Expected branch to point to "{exc.expected}" but it did not. Pull and try again. '
-                f"({exc})",
-            ) from None
-        except MissingPathError as exc:
-            raise _typed_error("UNPROCESSABLE", f"A path was requested for deletion which does not exist as of commit oid `{input.expected_head_oid}`: {exc}") from None
+        from app.services.repository_lock import repository_write_lock
 
-        await record_moved_branch(db, repo, branch, input.expected_head_oid, oid)
+        # One ref write to this repository at a time, from the commit
+        # through its branch record. The lock is released when this field
+        # is done rather than held to the end of the request (as updateRefs
+        # releases its own), so a request mixing createCommitOnBranch and
+        # updateRefs fields on different repositories never holds one lock
+        # while waiting for another.
+        async with repository_write_lock(repo.id):
+            try:
+                oid = await commit_files(
+                    repo.disk_path,
+                    branch,
+                    input.expected_head_oid,
+                    additions,
+                    deletions,
+                    message,
+                    author=(current_user.name or current_user.login,
+                            current_user.email or f"{current_user.login}@users.noreply.github.com"),
+                    committer=("GitHub", "noreply@github.com"),
+                )
+            except StaleBranchError as exc:
+                if exc.actual is None:
+                    raise _typed_error(
+                        "NOT_FOUND", f"Could not resolve to a Ref with the name 'refs/heads/{branch}'."
+                    ) from None
+                raise _typed_error(
+                    "STALE_DATA",
+                    f'Expected branch to point to "{exc.expected}" but it did not. Pull and try again. '
+                    f"({exc})",
+                ) from None
+            except MissingPathError as exc:
+                raise _typed_error("UNPROCESSABLE", f"A path was requested for deletion which does not exist as of commit oid `{input.expected_head_oid}`: {exc}") from None
+
+            await record_moved_branch(db, repo, branch, input.expected_head_oid, oid)
 
         return CreateCommitOnBranchPayload(
             commit=Commit(oid=oid, message=message),
