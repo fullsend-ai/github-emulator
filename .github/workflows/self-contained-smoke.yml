@@ -327,12 +327,13 @@ jobs:
           tls="$(NODE_EXTRA_CA_CERTS="$CI_STACK_DIR/tls/ca.pem" node -e '
             const r = require("https").get("https://" + process.argv[1] + "/api/v3", res => { console.log(res.statusCode + " " + res.socket.remoteAddress); res.resume(); });
             r.on("error", e => console.log("error " + e.code));' "$CI_STACK_HOST")"
-          # The probe's verbose trace goes to a file: the diagnostics must
-          # come from the failing request itself, not a second request that a
-          # transient failure may let succeed. Printed only on failure below.
+          # The probe lives in scripts/github_probe.sh (shellcheck and
+          # tests/test_github_probe.py cover it): the diagnostics come from
+          # the failing request itself, not a second request that a transient
+          # failure may let succeed.
+          . scripts/github_probe.sh
           probe_err="$(mktemp)"
-          github="$(curl -s -v -o /dev/null -w '%{http_code}' https://api.github.com/zen 2>"$probe_err")" \
-            || github="curl-exit-$?"
+          github="$(github_probe_capture https://api.github.com/zen "$probe_err")"
           {
             echo "### ${{ matrix.name }}: $CI_STACK_HOST resolution (VM address $ip)"
             echo
@@ -351,26 +352,12 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           # Report the external probe before the local assertions below, so a
           # local failure cannot hide it; the exit decision waits until after
-          # them so local errors still surface when both fail.
-          #
-          # Any HTTP answer shows github.com still resolves and TLS works; an
-          # anonymous request may get 403 from GitHub's rate limit for the
-          # shared runner address. Only no answer (000) means DNS broke. A
-          # curl-exit-* value means curl itself failed (60: TLS verification,
-          # 6: DNS resolution, 7: connection): say which, with the trace the
-          # failing request left in $probe_err, instead of exiting silently.
+          # them so local errors still surface when both fail. The failure
+          # branches live in scripts/github_probe.sh: any HTTP answer passes
+          # (403 rate limiting included), and no answer or a curl failure
+          # annotates with the value and the trace of the failing request.
           probe_failed=0
-          case "$github" in
-            000)
-              echo "::error::api.github.com unreachable (no answer)"
-              probe_failed=1
-              ;;
-            curl-exit-*)
-              echo "::error::api.github.com probe failed with $github"
-              tail -n 40 "$probe_err" || true
-              probe_failed=1
-              ;;
-          esac
+          github_probe_report "$github" "$probe_err" || probe_failed=1
           rm -f "$probe_err"
           for got in "$got_glibc" "$got_dns" "$got_node" "$got_dotnet" "$got_container" "$got_go_pure" "$got_go_cgo"; do
             [ "$got" = "$ip" ] || { echo "::error::$CI_STACK_HOST resolved to '$got', not $ip"; exit 1; }
