@@ -327,7 +327,8 @@ jobs:
           tls="$(NODE_EXTRA_CA_CERTS="$CI_STACK_DIR/tls/ca.pem" node -e '
             const r = require("https").get("https://" + process.argv[1] + "/api/v3", res => { console.log(res.statusCode + " " + res.socket.remoteAddress); res.resume(); });
             r.on("error", e => console.log("error " + e.code));' "$CI_STACK_HOST")"
-          github="$(curl -s -o /dev/null -w '%{http_code}' https://api.github.com/zen)"
+          github="$(curl -s -o /dev/null -w '%{http_code}' https://api.github.com/zen)" \
+            || github="curl-exit-$?"
           {
             echo "### ${{ matrix.name }}: $CI_STACK_HOST resolution (VM address $ip)"
             echo
@@ -352,8 +353,21 @@ jobs:
           fi
           # Any HTTP answer shows github.com still resolves and TLS works; an
           # anonymous request may get 403 from GitHub's rate limit for the
-          # shared runner address. Only no answer (000) means DNS broke.
-          [ "$github" != 000 ] || { echo "::error::api.github.com unreachable"; exit 1; }
+          # shared runner address. Only no answer (000) means DNS broke. A
+          # curl-exit-* value means curl itself failed (60: TLS verification,
+          # 6: DNS resolution, 7: connection): say which, with verbose
+          # diagnostics, instead of exiting silently under bash -e.
+          case "$github" in
+            000)
+              echo "::error::api.github.com unreachable (no answer)"
+              exit 1
+              ;;
+            curl-exit-*)
+              echo "::error::api.github.com probe failed with $github"
+              curl -v https://api.github.com/zen 2>&1 | tail -n 40 || true
+              exit 1
+              ;;
+          esac
           # A container must not get the host from a copied /etc/hosts: an
           # OpenShell sandbox would then dial it directly, which its policy
           # refuses, instead of going through policy DNS and the proxy.
