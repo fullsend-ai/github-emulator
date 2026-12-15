@@ -35,6 +35,36 @@ api() {
     -H "Accept: application/vnd.github+json" "$API$path" "$@"
 }
 
+# For a run that never finished, the conclusions are all null. Print where
+# each job got to instead: its status, its steps and the tail of its log.
+print_unfinished_jobs() {
+  local id name job_status steps code
+  echo "run $run_id did not complete within 120s (last status: $status)" >&2
+  if [ "$(jq '.jobs | length' <<<"$jobs")" -eq 0 ]; then
+    echo "  the run has no jobs" >&2
+  fi
+  while IFS=$'\t' read -r id name job_status; do
+    echo "  job $name (id $id): status $job_status" >&2
+    steps="$(jq -r --argjson id "$id" '.jobs[] | select(.id == $id) | .steps // [] | .[]
+      | "    step \(.number) \(.name): \(.status), conclusion \(.conclusion)"' <<<"$jobs")"
+    if [ -n "$steps" ]; then
+      echo "$steps" >&2
+    else
+      echo "    no steps" >&2
+    fi
+    code="$(api GET "/repos/$ORG/$REPO/actions/jobs/$id/logs" -L \
+      -o "$WORK/job-$id.log" -w '%{http_code}' 2>/dev/null)" || true
+    if [ "$code" = 200 ] && [ -s "$WORK/job-$id.log" ]; then
+      echo "    last 20 lines of the job log:" >&2
+      tail -n 20 "$WORK/job-$id.log" | awk '{ print "      " $0 }' >&2
+    elif [ "$code" = 200 ]; then
+      echo "    the job log is empty" >&2
+    else
+      echo "    no job log available (HTTP ${code:-none})" >&2
+    fi
+  done < <(jq -r '.jobs[] | [.id, .name, .status] | @tsv' <<<"$jobs")
+}
+
 echo "== create org $ORG and repo $ORG/$REPO"
 api POST /admin/organizations -H 'Content-Type: application/json' \
   -d "{\"login\":\"$ORG\",\"admin\":\"admin\"}" -o /dev/null -w '%{http_code}\n'
@@ -87,6 +117,10 @@ for _ in $(seq 1 120); do
   fi
   sleep 1
 done
+if [ -z "$run_id" ]; then
+  echo "FAIL: no workflow_dispatch run appeared in $ORG/$REPO within 120s" >&2
+  exit 1
+fi
 conclusion="$(api GET "/repos/$ORG/$REPO/actions/runs/$run_id" | jq -r .conclusion)"
 echo "run $run_id: $conclusion"
 
@@ -96,6 +130,7 @@ consume_id="$(jq -r '.jobs[] | select(.name=="consume") | .id' <<<"$jobs")"
 log="$(api GET "/repos/$ORG/$REPO/actions/jobs/$consume_id/logs" -L)"
 
 if [ "$conclusion" != success ]; then
+  if [ "$status" != completed ]; then print_unfinished_jobs; fi
   echo "FAIL: run concluded $conclusion" >&2
   exit 1
 fi
