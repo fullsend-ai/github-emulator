@@ -32,25 +32,16 @@ def _pool_args(url: str) -> dict:
     return {}
 
 
-engine = create_async_engine(
-    settings.DATABASE_URL,
-    echo=False,
-    # Errors and logs leave out bound values: a rendered job step can hold
-    # a secret, and a failed statement's error is logged.
-    hide_parameters=True,
-    connect_args={
+def sqlite_connect_args() -> dict:
+    """Driver arguments for the emulator's SQLite connections."""
+    return {
         "check_same_thread": False,
         "timeout": settings.SQLITE_BUSY_TIMEOUT_MS / 1000,
-    },
-    **_pool_args(settings.DATABASE_URL),
-)
+    }
 
 
-@event.listens_for(engine.sync_engine, "connect")
 def _configure_sqlite_connection(dbapi_connection, connection_record):
     """Apply SQLite pragmas to every pooled connection."""
-    if not settings.DATABASE_URL.startswith("sqlite"):
-        return
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA journal_mode=WAL")
@@ -59,6 +50,27 @@ def _configure_sqlite_connection(dbapi_connection, connection_record):
         cursor.close()
 
 
+def apply_sqlite_connection_policy(engine) -> None:
+    """Give every connection of a SQLite engine WAL and the busy timeout.
+
+    The test suite applies this to its own engine too, so tests meet SQLite
+    writer contention as the server does: without it they ran in rollback-
+    journal mode, where a commit also blocks readers.
+    """
+    if engine.sync_engine.dialect.name == "sqlite":
+        event.listen(engine.sync_engine, "connect", _configure_sqlite_connection)
+
+
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    echo=False,
+    # Errors and logs leave out bound values: a rendered job step can hold
+    # a secret, and a failed statement's error is logged.
+    hide_parameters=True,
+    connect_args=sqlite_connect_args(),
+    **_pool_args(settings.DATABASE_URL),
+)
+apply_sqlite_connection_policy(engine)
 instrument_sqlite_engine(engine)
 
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)

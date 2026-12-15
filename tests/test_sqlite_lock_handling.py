@@ -92,6 +92,7 @@ def held_sqlite_writer_lock(db_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.sqlite_busy_timeout_ms(100)
 async def test_admin_import_repo_returns_retryable_503_on_sqlite_lock(
     client, db_session, test_user, test_token, tmp_path
 ):
@@ -124,6 +125,7 @@ async def test_admin_import_repo_returns_retryable_503_on_sqlite_lock(
 
 
 @pytest.mark.asyncio
+@pytest.mark.sqlite_busy_timeout_ms(100)
 async def test_delete_repo_returns_retryable_503_on_sqlite_lock_without_partial_delete(
     client, db_session, test_user, test_token, tmp_path
 ):
