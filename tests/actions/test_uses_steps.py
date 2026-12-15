@@ -375,6 +375,30 @@ async def test_an_upstream_archive_failure_is_logged_with_its_reason(
 
 
 @pytest.mark.asyncio
+async def test_an_unknown_archive_is_not_logged_as_a_warning(
+    client, uses_workflow, test_token, monkeypatch, caplog
+):
+    body = await _claim_job(client, test_token)
+    job_token = body["variables"]["system.github.token"]["Value"]
+
+    async def fake_fetch(name, sha, fmt):
+        raise UpstreamActionError(f"{name}@{sha} does not exist upstream", not_found=True)
+    monkeypatch.setattr(dt, "fetch_action_archive", fake_fetch)
+
+    basic = base64.b64encode(f"x-access-token:{job_token}".encode()).decode()
+    with caplog.at_level(logging.WARNING, logger="github_emulator.runner_broker"):
+        resp = await client.get(
+            f"/_apis/distributedtask/actions/archives/actions/checkout/{SHA}/archive.tar.gz",
+            headers={"Authorization": f"Basic {basic}"},
+        )
+    assert resp.status_code == 404
+    assert not [
+        r for r in caplog.records
+        if r.name == "github_emulator.runner_broker" and r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.asyncio
 async def test_archive_refuses_a_foreign_credential(client, uses_workflow, test_token):
     basic = base64.b64encode(b"x-access-token:not-a-job-token").decode()
     resp = await client.get(
