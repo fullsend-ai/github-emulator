@@ -34,10 +34,14 @@ ref-record replay). The review on #33 named three cases outside it.
 
 ## Not done
 
-- The REST and `createCommitOnBranch` routes still take the lock with
-  `hold_repository_lock`, released by `RequestContextMiddleware` once the
-  response is sent. Moving them to `async with` would re-indent the route
-  bodies and changes no behaviour.
+- The REST routes still take the lock with `hold_repository_lock`,
+  released by `RequestContextMiddleware` once the response is sent. Each
+  writes one repository per request, so moving them to `async with` would
+  re-indent the route bodies and change no behaviour. GraphQL
+  `createCommitOnBranch` did the same until github-emulator#158. It now
+  releases its lock when its field is done, as `updateRefs` does, so a
+  request that mixes the two fields across repositories cannot deadlock
+  with its mirror image.
 - The replay is in process, not a durable queue: a restart during the
   replay loses the activity.
 - The git transport's post-push task and `updateRefs` still drop push
@@ -53,5 +57,8 @@ ref-record replay). The review on #33 named three cases outside it.
     run, one `pull_request_target` run and one webhook of each;
   - after failures other than a lock, the ref goes back or the created ref
     is removed;
-  - a failure after the commit leaves the ref.
+  - a failure after the commit leaves the ref;
+  - two requests, each mixing `createCommitOnBranch` and `updateRefs` on
+    two repositories in opposite orders, both complete (#158). Against the
+    request-lifetime lock this test times out.
 - `uv run pytest tests/test_api_commit_lock_replay.py tests/test_update_refs_graphql.py tests/test_post_push_step_failure.py tests/test_ref_write_ordering.py`
