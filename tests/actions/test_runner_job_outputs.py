@@ -360,9 +360,38 @@ async def _requeue_job(db_session, job_id):
     await db_session.commit()
 
 
+# Long enough for a request to reach the runner's lock on a slow machine; a
+# request that never gets there fails the test instead of hanging it.
+LOCK_WAIT_TIMEOUT = 10
+
+
+def _signal_lock_waits(monkeypatch, count: int) -> list[asyncio.Event]:
+    """Set the next of ``count`` events as each report of a job's end begins.
+
+    The request has loaded the job by then, and _report_job_end takes the
+    runner's lock before anything else; the wrapper delegates without
+    yielding first. So once a request's event is set and the test runs
+    again, that request is queued on the lock, ahead of any started later.
+    """
+    entered = [asyncio.Event() for _ in range(count)]
+    pending = iter(entered)
+    report_job_end = dt._report_job_end
+
+    async def signalled(*args, **kwargs):
+        next(pending).set()
+        return await report_job_end(*args, **kwargs)
+
+    monkeypatch.setattr(dt, "_report_job_end", signalled)
+    return entered
+
+
+async def _waiting_on_lock(entered: asyncio.Event) -> None:
+    await asyncio.wait_for(entered.wait(), LOCK_WAIT_TIMEOUT)
+
+
 @pytest.mark.parametrize("move", [_cancel_job, _requeue_job], ids=["cancelled", "requeued"])
 async def test_outputs_of_an_event_that_waited_on_the_lock_are_not_kept(
-    client, db_session, uses_workflow, test_token, move  # noqa: F811
+    client, db_session, uses_workflow, test_token, move, monkeypatch  # noqa: F811
 ):
     """The event loads the running job, then waits for the runner's lock;
     the job is cancelled or requeued meanwhile. Its outputs stay unset."""
@@ -370,6 +399,7 @@ async def test_outputs_of_an_event_that_waited_on_the_lock_are_not_kept(
     token = body["variables"]["system.github.token"]["Value"]
     job = (await db_session.execute(select(WorkflowJob))).scalars().first()
     job_id, runner_id = job.id, job.runner_id
+    [entered] = _signal_lock_waits(monkeypatch, 1)
 
     lock = dt._runner_lock(runner_id)
     await lock.acquire()
@@ -377,7 +407,7 @@ async def test_outputs_of_an_event_that_waited_on_the_lock_are_not_kept(
         _raise(client, body, token, _event(body["jobId"], {"stage": {"value": "late"}}))
     )
     try:
-        await asyncio.sleep(0.2)
+        await _waiting_on_lock(entered)
         assert not event.done()
         await move(db_session, job_id)
     finally:
@@ -390,7 +420,7 @@ async def test_outputs_of_an_event_that_waited_on_the_lock_are_not_kept(
 
 
 async def test_two_events_waiting_on_the_lock_keep_the_first_result_and_outputs(
-    client, db_session, uses_workflow, test_token  # noqa: F811
+    client, db_session, uses_workflow, test_token, monkeypatch  # noqa: F811
 ):
     """Both events load the running job and pass the status check, then wait
     for the runner's lock. The one that gets it first completes the job; the
@@ -401,6 +431,7 @@ async def test_two_events_waiting_on_the_lock_keep_the_first_result_and_outputs(
     token = body["variables"]["system.github.token"]["Value"]
     job = (await db_session.execute(select(WorkflowJob))).scalars().first()
     job_id, runner_id = job.id, job.runner_id
+    first_entered, second_entered = _signal_lock_waits(monkeypatch, 2)
 
     lock = dt._runner_lock(runner_id)
     await lock.acquire()
@@ -408,11 +439,11 @@ async def test_two_events_waiting_on_the_lock_keep_the_first_result_and_outputs(
         first = asyncio.create_task(
             _raise(client, body, token, _event(body["jobId"], {"stage": {"value": "first"}}))
         )
-        await asyncio.sleep(0.2)
+        await _waiting_on_lock(first_entered)
         second = asyncio.create_task(_raise(client, body, token, {
             **_event(body["jobId"], {"stage": {"value": "second"}}), "result": "failed",
         }))
-        await asyncio.sleep(0.2)
+        await _waiting_on_lock(second_entered)
         assert not first.done() and not second.done()
     finally:
         lock.release()
