@@ -19,9 +19,15 @@ Compared with the same workflow run on GitHub:
 ## Fix
 
 - A job token may call `DELETE /installation/token` whatever permissions its
-  job declared, and gets 204. From then on the REST, GraphQL and git routes
-  answer 401 "Bad credentials" for it, public repositories included. A
-  personal access token still gets 403.
+  job declared, and gets 204. From then on the REST and GraphQL routes
+  answer 401 "Bad credentials" for it, public repositories included, when
+  it is presented as a Bearer or token credential. A Basic password is not
+  checked for revocation: an unrevoked job token sent as git's
+  `x-access-token` credential was already anonymous, and it stays so after
+  revocation, so public git fetches keep working. A personal access token
+  still gets 403, and an unauthenticated or unknown caller gets 401
+  ("Requires authentication" when no credential was sent) where the
+  emulator used to answer 403 for every refused caller.
 - The runner authenticates with the same token, so the revocation doesn't
   apply to the runner protocol: the job still reports its steps, logs and
   result.
@@ -39,6 +45,7 @@ Compared with the same workflow run on GitHub:
 Tests: `tests/actions/test_job_token_installation_routes.py`
 (`test_a_job_token_revokes_itself_for_the_api_only`,
 `test_a_revoked_job_token_is_refused_even_on_a_public_repository`,
+`test_a_revoked_job_token_is_bad_credentials_on_graphql`,
 `test_a_personal_access_token_cannot_use_the_job_token_revoke`,
 `test_a_revocation_is_kept_until_its_token_expires`) and
 `tests/actions/test_finished_job_logs.py`
