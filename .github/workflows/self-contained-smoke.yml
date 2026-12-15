@@ -327,7 +327,11 @@ jobs:
           tls="$(NODE_EXTRA_CA_CERTS="$CI_STACK_DIR/tls/ca.pem" node -e '
             const r = require("https").get("https://" + process.argv[1] + "/api/v3", res => { console.log(res.statusCode + " " + res.socket.remoteAddress); res.resume(); });
             r.on("error", e => console.log("error " + e.code));' "$CI_STACK_HOST")"
-          github="$(curl -s -o /dev/null -w '%{http_code}' https://api.github.com/zen)" \
+          # The probe's verbose trace goes to a file: the diagnostics must
+          # come from the failing request itself, not a second request that a
+          # transient failure may let succeed. Printed only on failure below.
+          probe_err="$(mktemp)"
+          github="$(curl -s -v -o /dev/null -w '%{http_code}' https://api.github.com/zen 2>"$probe_err")" \
             || github="curl-exit-$?"
           {
             echo "### ${{ matrix.name }}: $CI_STACK_HOST resolution (VM address $ip)"
@@ -345,29 +349,36 @@ jobs:
             echo "| Node https to https://$CI_STACK_HOST/api/v3 | $tls |"
             echo "| https://api.github.com/zen | $github |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Report the external probe before the local assertions below, so a
+          # local failure cannot hide it; the exit decision waits until after
+          # them so local errors still surface when both fail.
+          #
+          # Any HTTP answer shows github.com still resolves and TLS works; an
+          # anonymous request may get 403 from GitHub's rate limit for the
+          # shared runner address. Only no answer (000) means DNS broke. A
+          # curl-exit-* value means curl itself failed (60: TLS verification,
+          # 6: DNS resolution, 7: connection): say which, with the trace the
+          # failing request left in $probe_err, instead of exiting silently.
+          probe_failed=0
+          case "$github" in
+            000)
+              echo "::error::api.github.com unreachable (no answer)"
+              probe_failed=1
+              ;;
+            curl-exit-*)
+              echo "::error::api.github.com probe failed with $github"
+              tail -n 40 "$probe_err" || true
+              probe_failed=1
+              ;;
+          esac
+          rm -f "$probe_err"
           for got in "$got_glibc" "$got_dns" "$got_node" "$got_dotnet" "$got_container" "$got_go_pure" "$got_go_cgo"; do
             [ "$got" = "$ip" ] || { echo "::error::$CI_STACK_HOST resolved to '$got', not $ip"; exit 1; }
           done
           if [ "${tls%% *}" != 200 ] || [ "${tls##* }" != "$ip" ]; then
             echo "::error::https to $CI_STACK_HOST: $tls"; exit 1
           fi
-          # Any HTTP answer shows github.com still resolves and TLS works; an
-          # anonymous request may get 403 from GitHub's rate limit for the
-          # shared runner address. Only no answer (000) means DNS broke. A
-          # curl-exit-* value means curl itself failed (60: TLS verification,
-          # 6: DNS resolution, 7: connection): say which, with verbose
-          # diagnostics, instead of exiting silently under bash -e.
-          case "$github" in
-            000)
-              echo "::error::api.github.com unreachable (no answer)"
-              exit 1
-              ;;
-            curl-exit-*)
-              echo "::error::api.github.com probe failed with $github"
-              curl -v https://api.github.com/zen 2>&1 | tail -n 40 || true
-              exit 1
-              ;;
-          esac
+          [ "$probe_failed" = 0 ] || exit 1
           # A container must not get the host from a copied /etc/hosts: an
           # OpenShell sandbox would then dial it directly, which its policy
           # refuses, instead of going through policy DNS and the proxy.
