@@ -393,13 +393,16 @@ async def test_mixed_create_commit_and_update_refs_on_two_repositories_do_not_de
     node_b, head_b = await _graphql_repo(client, test_token, "mixed-deadlock-b")
 
     # Pause the first commit's branch record (inside its field) until released.
-    paused, release = asyncio.Event(), asyncio.Event()
+    # Request two's own commit record sets ``two_recorded``.
+    paused, release, two_recorded = asyncio.Event(), asyncio.Event(), asyncio.Event()
     real = branch_service.record_moved_branch
 
     async def paused_record(*args, **kwargs):
         if not paused.is_set():
             paused.set()
             await release.wait()
+        else:
+            two_recorded.set()
         return await real(*args, **kwargs)
 
     monkeypatch.setattr(branch_service, "record_moved_branch", paused_record)
@@ -418,11 +421,25 @@ async def test_mixed_create_commit_and_update_refs_on_two_repositories_do_not_de
 
     # Request one pauses inside its commit to repository a, holding a's lock.
     one = asyncio.create_task(request("mixed-deadlock-a", head_a, "one.txt", node_b, head_b, "refs/heads/one"))
-    await paused.wait()
-    # Request two commits to repository b, then its updateRefs waits for a's lock.
-    two = asyncio.create_task(request("mixed-deadlock-b", head_b, "two.txt", node_a, head_a, "refs/heads/two"))
-    await asyncio.sleep(0.3)
-    release.set()
+    two = None
+    try:
+        # A broken interception fails here instead of hanging the suite.
+        await asyncio.wait_for(paused.wait(), timeout=15)
+        # Request two commits to repository b, then its updateRefs waits for a's lock.
+        two = asyncio.create_task(request("mixed-deadlock-b", head_b, "two.txt", node_a, head_a, "refs/heads/two"))
+        await asyncio.wait_for(two_recorded.wait(), timeout=15)
+        await asyncio.sleep(0.3)
+        # Request one still holds a's lock, so request two is blocked: not
+        # done, and its updateRefs write to repository a is not yet visible.
+        assert not two.done()
+        assert await _head(client, test_token, "mixed-deadlock-a", "two") is None
+    except BaseException:
+        for task in (one, two):
+            if task is not None:
+                task.cancel()
+        raise
+    finally:
+        release.set()
 
     responses = await asyncio.wait_for(asyncio.gather(one, two), timeout=15)
     oids = []
