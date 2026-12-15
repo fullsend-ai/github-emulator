@@ -201,6 +201,7 @@ Actions visibility and runner evaluation.
 - `docs/bugs/fixed/emulator-runner-expression-functions-differ-from-actions.md`
 - `docs/bugs/fixed/cancellation-lost-after-a-broker-restart.md`
 - `docs/bugs/fixed/one-runner-claims-two-jobs.md`
+- `docs/bugs/fixed/expression-string-functions-are-false-for-non-primitive-operands.md`
 
 ## Decisions
 

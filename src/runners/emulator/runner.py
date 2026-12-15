@@ -720,11 +720,13 @@ class _StepIfParser:
         if name == "format" and arguments:
             return _format_expression(arguments[0], arguments[1:])
         # startsWith, endsWith and contains compare strings case-insensitively,
-        # as Actions and the server do.
-        if name == "startsWith" and len(arguments) == 2:
-            return _expression_string(arguments[0]).lower().startswith(_expression_string(arguments[1]).lower())
-        if name == "endsWith" and len(arguments) == 2:
-            return _expression_string(arguments[0]).lower().endswith(_expression_string(arguments[1]).lower())
+        # as Actions and the server do. Actions compares only primitives: an
+        # array or object operand is false, never matched as its JSON text.
+        if name in ("startsWith", "endsWith") and len(arguments) == 2:
+            if any(isinstance(argument, (list, dict)) for argument in arguments):
+                return False
+            text, affix = (_expression_string(argument).lower() for argument in arguments)
+            return text.startswith(affix) if name == "startsWith" else text.endswith(affix)
         if name == "join" and len(arguments) in (1, 2):
             items = arguments[0]
             separator = "," if len(arguments) == 1 else _expression_string(arguments[1])
@@ -742,10 +744,11 @@ class _StepIfParser:
             haystack, needle = arguments
             # An array contains an item equal to the needle by Actions' ==
             # (so 1 matches '1'); an object contains nothing; anything else
-            # is a string containing a substring.
+            # is a string containing a substring, which an array or object
+            # needle never is.
             if isinstance(haystack, list):
                 return any(_loose_equal(item, needle) for item in haystack)
-            if isinstance(haystack, dict):
+            if isinstance(haystack, dict) or isinstance(needle, (list, dict)):
                 return False
             return _expression_string(needle).lower() in _expression_string(haystack).lower()
         raise ValueError(f"unsupported function {name}")
