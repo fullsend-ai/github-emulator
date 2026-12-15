@@ -602,17 +602,20 @@ class _IfExpressionParser:
     def _call(self, name: str, arguments: list[object]) -> object:
         if name in _STATUS_FUNCTIONS and not arguments:
             return job_status(name, self.context)
-        if name == "startsWith" and len(arguments) == 2:
-            return _string(arguments[0]).lower().startswith(_string(arguments[1]).lower())
-        if name == "endsWith" and len(arguments) == 2:
-            return _string(arguments[0]).lower().endswith(_string(arguments[1]).lower())
+        # Actions compares only primitives here: an array or object operand
+        # is false, never matched as its text.
+        if name in ("startsWith", "endsWith") and len(arguments) == 2:
+            if any(isinstance(argument, (list, dict)) for argument in arguments):
+                return False
+            text, affix = (_string(argument).lower() for argument in arguments)
+            return text.startswith(affix) if name == "startsWith" else text.endswith(affix)
         if name == "contains" and len(arguments) == 2:
             haystack, needle = arguments
             # Case-insensitive, as on GitHub: a string contains a substring;
             # an array contains an item equal to the needle.
             if isinstance(haystack, list):
                 return any(_compare("==", item, needle) for item in haystack)
-            if isinstance(haystack, dict):
+            if isinstance(haystack, dict) or isinstance(needle, (list, dict)):
                 return False
             return _string(needle).lower() in _string(haystack).lower()
         if name == "format" and arguments:

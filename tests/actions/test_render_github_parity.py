@@ -329,6 +329,26 @@ def test_array_membership_uses_loose_equality_on_the_emulator_runner():
         assert _server_then_runner(expression, context) == (expected, expected), expression
 
 
+def test_string_functions_are_false_for_an_array_or_object_operand():
+    # Actions compares only primitives: an array or object is never matched
+    # as its JSON text, though '[]' would otherwise contain '[]'.
+    context = {**CONTEXT, "inputs": {"items": ["a"], "map": {"a": 1}}}
+    for expression, expected in (
+        ("contains('[]', fromJSON('[]'))", "false"),
+        ("contains('{}', fromJSON('{}'))", "false"),
+        ("contains('[\"a\"]', inputs.items)", "false"),
+        ("startsWith('[]', fromJSON('[]'))", "false"),
+        ("endsWith('{}', fromJSON('{}'))", "false"),
+        ("startsWith(inputs.items, '[')", "false"),
+        ("endsWith(inputs.map, '}')", "false"),
+        ("contains('Hello', 'ell')", "true"),
+        ("contains('123', 1)", "true"),
+        ("startsWith('[]', '[')", "true"),
+        ("endsWith('true', true)", "true"),
+    ):
+        assert _server_then_runner(expression, context) == (expected, expected), expression
+
+
 def test_filter_accessors_on_a_value_the_runner_resolves():
     import json
 
