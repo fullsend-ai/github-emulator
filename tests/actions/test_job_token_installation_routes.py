@@ -97,6 +97,28 @@ async def test_a_revoked_job_token_is_refused_even_on_a_public_repository(client
 
 
 @pytest.mark.asyncio
+async def test_a_revoked_job_token_is_bad_credentials_on_graphql(client, job_token):
+    # GraphQL used to swallow the refusal and resolve as anonymous, so a
+    # revoked token could still read public data with a normal 200.
+    query = {"query": '{ repository(owner: "testuser", name: "jobtok") { name } }'}
+    headers = {"Authorization": f"Bearer {job_token}"}
+    working = await client.post("/api/graphql", headers=headers, json=query)
+    assert working.status_code == 200, working.text
+    assert working.json()["data"]["repository"]["name"] == "jobtok"
+
+    assert (await client.delete(f"{API}/installation/token", headers=headers)).status_code == 204
+
+    refused = await client.post("/api/graphql", headers=headers, json=query)
+    assert refused.status_code == 401, refused.text
+    assert refused.json()["message"] == "Bad credentials"
+
+    # An anonymous request still resolves with no user.
+    anonymous = await client.post("/api/graphql", json=query)
+    assert anonymous.status_code == 200, anonymous.text
+    assert anonymous.json()["data"]["repository"]["name"] == "jobtok"
+
+
+@pytest.mark.asyncio
 async def test_a_personal_access_token_cannot_use_the_job_token_revoke(client, test_token):
     resp = await client.delete(f"{API}/installation/token", headers=auth_headers(test_token))
     assert resp.status_code == 403, resp.text

@@ -316,11 +316,23 @@ def create_app() -> FastAPI:
             db: AsyncSession = Depends(get_db),
         ):
             """Provide db session and authenticated user to GraphQL resolvers."""
+            from fastapi import HTTPException
+
             from app.api.deps import get_current_user
 
             user = None
             try:
                 user = await get_current_user(request, db)
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    # Refused credentials are refused here too, not silently
+                    # downgraded to anonymous: a revoked job token gets the
+                    # same 401 Bad credentials as on the REST routes, instead
+                    # of a normal response for public data.
+                    raise
+                # A permission refusal keeps the documented anonymous
+                # fallback for job tokens (job-tokens-cannot-use-graphql.md).
+                pass
             except Exception:  # noqa: S110 - an anonymous request resolves with no user
                 pass
             return {"db": db, "user": user, "request": request}
