@@ -4,17 +4,24 @@ import asyncio
 import hashlib
 import os
 import secrets
-import tempfile
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.database import Base, get_db
+from app.config import settings
+from app.database import Base, apply_sqlite_connection_policy, get_db, sqlite_connect_args
 
 # API prefix constant for use in all test files
 API = "/api/v3"
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "sqlite_busy_timeout_ms(ms): run the test with this SQLite busy timeout",
+    )
 
 
 @pytest.fixture(scope="session")
@@ -26,15 +33,24 @@ def event_loop():
 
 
 @pytest_asyncio.fixture
-async def db_engine(tmp_path):
-    """Create a fresh in-memory SQLite database for each test."""
+async def db_engine(tmp_path, request, monkeypatch):
+    """Create a fresh SQLite database file for each test.
+
+    Its connections get the server's policy (WAL, SQLITE_BUSY_TIMEOUT_MS),
+    so a write that meets another writer (a background webhook delivery,
+    say) waits for it as on the server. A 100 ms timeout and rollback
+    journal made such writes answer 503 whenever CI ran slowly (#167).
+    A test that holds the writer lock on purpose shortens the timeout with
+    ``@pytest.mark.sqlite_busy_timeout_ms(ms)``.
+    """
     import app.models  # noqa: F401 - populate SQLAlchemy metadata before create_all
 
+    marker = request.node.get_closest_marker("sqlite_busy_timeout_ms")
+    if marker is not None:
+        monkeypatch.setattr(settings, "SQLITE_BUSY_TIMEOUT_MS", marker.args[0])
     db_url = f"sqlite+aiosqlite:///{tmp_path}/test.db"
-    engine = create_async_engine(
-        db_url,
-        connect_args={"check_same_thread": False, "timeout": 0.1},
-    )
+    engine = create_async_engine(db_url, connect_args=sqlite_connect_args())
+    apply_sqlite_connection_policy(engine)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield engine
@@ -62,7 +78,6 @@ async def app(db_engine, tmp_path):
     os.makedirs(str(tmp_path / "data" / "repos"), exist_ok=True)
 
     from app.main import create_app
-    from app.config import settings
 
     settings.DATA_DIR = str(tmp_path / "data")
     settings.DATABASE_URL = f"sqlite+aiosqlite:///{tmp_path}/test.db"
