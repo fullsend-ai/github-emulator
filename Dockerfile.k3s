@@ -6,7 +6,7 @@ RUN npm ci
 COPY src/frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # Install git, supervisor, and Caddy
 # Caddy from a pinned GitHub release, checked against the SHA-512 its
