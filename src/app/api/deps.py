@@ -26,7 +26,7 @@ from app.services.browser_session_service import (
     verify_browser_session,
 )
 from app.services.job_token_scope import set_job_repository
-from app.services.job_token_service import validate_job_token
+from app.services.job_token_service import job_token_revoked_for_api, validate_job_token
 from app.services.pull_request_runs import is_fork_pull_request_run
 
 # ---------------------------------------------------------------------------
@@ -162,6 +162,10 @@ async def _resolve_user(
     validated = await validate_job_token(db, token_value)
     if validated is not None:
         job, run = validated
+        if job_token_revoked_for_api(token_value):
+            # Refused outright, as GitHub does: falling through to anonymous
+            # would let a revoked token still read public repositories.
+            raise HTTPException(status_code=401, detail="Bad credentials")
         if _is_user_scoped(request.url.path):
             # GitHub's GITHUB_TOKEN is an installation token: /user and
             # /user/* are not for it, whoever triggered the run.
@@ -171,6 +175,7 @@ async def _resolve_user(
         set_job_repository(run.repo_id)
         request.state.workflow_job = job
         request.state.workflow_run = run
+        request.state.workflow_job_token = token_value
         request.state.workflow_job_permissions = job.permissions
         # A job token is scoped by the permissions its job declared. Enforcing
         # here covers every route without touching them individually, and
