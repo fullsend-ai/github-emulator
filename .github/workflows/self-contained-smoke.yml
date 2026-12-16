@@ -327,7 +327,13 @@ jobs:
           tls="$(NODE_EXTRA_CA_CERTS="$CI_STACK_DIR/tls/ca.pem" node -e '
             const r = require("https").get("https://" + process.argv[1] + "/api/v3", res => { console.log(res.statusCode + " " + res.socket.remoteAddress); res.resume(); });
             r.on("error", e => console.log("error " + e.code));' "$CI_STACK_HOST")"
-          github="$(curl -s -o /dev/null -w '%{http_code}' https://api.github.com/zen)"
+          # The probe lives in scripts/github_probe.sh (shellcheck and
+          # tests/test_github_probe.py cover it): the diagnostics come from
+          # the failing request itself, not a second request that a transient
+          # failure may let succeed.
+          . scripts/github_probe.sh
+          probe_err="$(mktemp)"
+          github="$(github_probe_capture https://api.github.com/zen "$probe_err")"
           {
             echo "### ${{ matrix.name }}: $CI_STACK_HOST resolution (VM address $ip)"
             echo
@@ -344,16 +350,22 @@ jobs:
             echo "| Node https to https://$CI_STACK_HOST/api/v3 | $tls |"
             echo "| https://api.github.com/zen | $github |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Report the external probe before the local assertions below, so a
+          # local failure cannot hide it; the exit decision waits until after
+          # them so local errors still surface when both fail. The failure
+          # branches live in scripts/github_probe.sh: any HTTP answer passes
+          # (403 rate limiting included), and no answer or a curl failure
+          # annotates with the value and the trace of the failing request.
+          probe_failed=0
+          github_probe_report "$github" "$probe_err" || probe_failed=1
+          rm -f "$probe_err"
           for got in "$got_glibc" "$got_dns" "$got_node" "$got_dotnet" "$got_container" "$got_go_pure" "$got_go_cgo"; do
             [ "$got" = "$ip" ] || { echo "::error::$CI_STACK_HOST resolved to '$got', not $ip"; exit 1; }
           done
           if [ "${tls%% *}" != 200 ] || [ "${tls##* }" != "$ip" ]; then
             echo "::error::https to $CI_STACK_HOST: $tls"; exit 1
           fi
-          # Any HTTP answer shows github.com still resolves and TLS works; an
-          # anonymous request may get 403 from GitHub's rate limit for the
-          # shared runner address. Only no answer (000) means DNS broke.
-          [ "$github" != 000 ] || { echo "::error::api.github.com unreachable"; exit 1; }
+          [ "$probe_failed" = 0 ] || exit 1
           # A container must not get the host from a copied /etc/hosts: an
           # OpenShell sandbox would then dial it directly, which its policy
           # refuses, instead of going through policy DNS and the proxy.
