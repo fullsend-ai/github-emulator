@@ -63,11 +63,17 @@
 #                   loopback answers). systemd-resolved always answers
 #                   *.localhost with loopback, so a dnsmasq on 127.0.0.2
 #                   answers this one name (and its subdomains) and forwards
-#                   everything else to the previous resolver;
-#                   /etc/resolv.conf points at it. Deliberately no
-#                   /etc/hosts line: podman copies that file into every
-#                   container, and a sandbox must resolve the name through
-#                   OpenShell's policy DNS, not from the file.
+#                   everything else to the previous resolvers: every
+#                   nameserver in the original /etc/resolv.conf, tried in
+#                   its order (--strict-order), except dnsmasq's own
+#                   127.0.0.2 and 127.0.0.100, the loopback resolver of
+#                   GitHub's egress proxy on some hosted runners, which can
+#                   answer with loopback addresses (#178). `start` fails if
+#                   none is left. /etc/resolv.conf points at dnsmasq.
+#                   Deliberately no /etc/hosts line: podman copies that
+#                   file into every container, and a sandbox must resolve
+#                   the name through OpenShell's policy DNS, not from the
+#                   file.
 #                   Other names resolve as before. Linux only (sudo); a no-op
 #                   elsewhere. Implies CI_STACK_BIND=0.0.0.0 unless that is set.
 #                   `stop` does not undo it: the VM is discarded after the job.
@@ -420,6 +426,17 @@ remove_nat() {
   fi
 }
 
+# The resolvers dnsmasq forwards other names to, one per line: the
+# nameservers in resolv.conf file $1, in order and without repeats, except
+# dnsmasq's own 127.0.0.2 and 127.0.0.100, the resolver of GitHub's egress
+# proxy on some hosted runners (#178). That one can answer with loopback
+# addresses, which a container with its own network cannot reach and
+# OpenShell's policy DNS refuses; the runner's resolv.conf lists the usual
+# resolvers after it, so names resolve the same way on every runner.
+dns_upstreams() {
+  awk '$1 == "nameserver" && $2 != "127.0.0.2" && $2 != "127.0.0.100" && !seen[$2]++ { print $2 }' "$1"
+}
+
 # Resolve HOST (*.localhost) to this machine's own address for every client;
 # see CI_STACK_LOCALHOST_DNS above. Idempotent.
 localhost_dns() {
@@ -432,7 +449,7 @@ localhost_dns() {
     *.localhost) ;;
     *) echo "CI_STACK_LOCALHOST_DNS needs a CI_STACK_HOST ending in .localhost, got $HOST" >&2; exit 2 ;;
   esac
-  local ip upstream
+  local ip upstreams=()
   ip="$(vm_address)"
   if [ -z "$ip" ]; then
     echo "CI_STACK_LOCALHOST_DNS: could not find this machine's address" >&2
@@ -450,12 +467,19 @@ localhost_dns() {
     sudo cp "$DIR/hosts.new" /etc/hosts
     rm -f "$DIR/hosts.new"
   fi
-  # Everything that asks DNS. Keep the first resolver seen as the
-  # upstream, so a second start does not forward dnsmasq to itself.
+  # Everything that asks DNS. Keep the first resolv.conf seen, so a
+  # second start does not forward dnsmasq to itself.
   if [ ! -f "$DIR/resolv.conf.orig" ]; then
     cp -L /etc/resolv.conf "$DIR/resolv.conf.orig"
   fi
-  upstream="$(awk '$1 == "nameserver" { print $2; exit }' "$DIR/resolv.conf.orig")"
+  mapfile -t upstreams < <(dns_upstreams "$DIR/resolv.conf.orig")
+  if [ "${#upstreams[@]}" = 0 ]; then
+    echo "CI_STACK_LOCALHOST_DNS: no usable nameserver in $DIR/resolv.conf.orig" \
+      "(127.0.0.2 and the egress proxy's 127.0.0.100 are skipped)" >&2
+    exit 1
+  fi
+  local servers=() server
+  for server in "${upstreams[@]}"; do servers+=(--server="$server"); done
   install_dnsmasq
   sudo ip addr add 127.0.0.2/8 dev lo 2>/dev/null || true
   if [ -f "$DIR/dnsmasq.pid" ] && sudo kill -0 "$(cat "$DIR/dnsmasq.pid")" 2>/dev/null; then
@@ -501,12 +525,12 @@ localhost_dns() {
     echo "$RAW_NAME -> $raw_ip"
   fi
   sudo dnsmasq --listen-address=127.0.0.2 --bind-interfaces --port=53 --no-resolv --no-hosts \
-    --server="$upstream" --address="/$HOST/$ip" ${extra[@]+"${extra[@]}"} --pid-file="$DIR/dnsmasq.pid"
+    --strict-order "${servers[@]}" --address="/$HOST/$ip" ${extra[@]+"${extra[@]}"} --pid-file="$DIR/dnsmasq.pid"
   # /etc/resolv.conf is a symlink into systemd-resolved's runtime directory on
   # Ubuntu; replace the link, not the file resolved owns.
   sudo rm -f /etc/resolv.conf
   printf 'nameserver 127.0.0.2\noptions edns0 trust-ad\n' | sudo tee /etc/resolv.conf >/dev/null
-  echo "$HOST -> $ip (hosts file and dnsmasq on 127.0.0.2; other names via $upstream)"
+  echo "$HOST -> $ip (hosts file and dnsmasq on 127.0.0.2; other names via ${upstreams[*]}, in that order)"
 }
 
 # What a runner and the steps it starts need to trust the emulator.
