@@ -3,6 +3,7 @@ and forwards other names to every usable original resolver, in order."""
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -135,28 +136,40 @@ def test_upstreams_can_be_empty(tmp_path):
     assert _dns_upstreams(tmp_path, "nameserver 127.0.0.100\nnameserver 127.0.0.2\n") == []
 
 
-def _localhost_dns(tmp_path: Path, resolv_conf: str):
+def _localhost_dns(tmp_path: Path, resolv_conf: str, *, raw_host=False, stubs=None, saved_raw=None,
+                   isolated_path=False):
     """localhost_dns(), cut from the script, with a saved resolv.conf and
-    stubs that keep it away from /etc, apt and the network."""
+    stubs that keep it away from /etc, apt and the network. isolated_path
+    leaves the system's directories off PATH (only the stubs and a few
+    tools), so a dig installed there is not found."""
     state = tmp_path / "state"
     state.mkdir()
     (state / "resolv.conf.orig").write_text(resolv_conf)
+    if saved_raw is not None:
+        (state / "raw-upstream-addr").write_text(saved_raw)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    stubs = {"sudo": SUDO_RECORDING, "dnsmasq": "#!/bin/sh\n", "uname": "#!/bin/sh\necho Linux\n"}
-    for name, body in stubs.items():
+    all_stubs = {"sudo": SUDO_RECORDING, "dnsmasq": "#!/bin/sh\n", "uname": "#!/bin/sh\necho Linux\n",
+                 "ip": "#!/bin/sh\n", **(stubs or {})}
+    for name, body in all_stubs.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    functions = "".join(_function(name) for name in ("install_dnsmasq", "dns_upstreams", "localhost_dns"))
+    path = f"{bin_dir}:{os.environ['PATH']}"
+    if isolated_path:
+        for tool in ("awk", "cat", "cp", "grep", "head", "rm", "sleep"):
+            (bin_dir / tool).symlink_to(shutil.which(tool))
+        path = str(bin_dir)
+    functions = "".join(_function(name) for name in (
+        "install_dnsmasq", "dns_upstreams", "usable_raw_addr", "raw_upstream_addr", "localhost_dns"))
     settings = (
-        f"LOCALHOST_DNS=1 HOST=ghemu.localhost DIR={state} RAW_HOST=0 RAW_ADDR= "
+        f"LOCALHOST_DNS=1 HOST=ghemu.localhost DIR={state} RAW_HOST={int(raw_host)} RAW_ADDR= "
         "RAW_NAME=raw.githubusercontent.com\nvm_address() { echo 10.1.0.68; }\n"
     )
     argv = tmp_path / "dnsmasq-argv"
     result = subprocess.run(
         ["/bin/bash", "-c", f"set -euo pipefail\n{settings}{functions}localhost_dns\n"],
         capture_output=True, text=True, stdin=subprocess.DEVNULL,
-        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "DNSMASQ_ARGV": str(argv)},
+        env={"PATH": path, "DNSMASQ_ARGV": str(argv), "CALLS": str(tmp_path / "calls")},
     )
     return result, argv.read_text().splitlines() if argv.exists() else None
 
@@ -187,3 +200,117 @@ def test_no_usable_resolver_stops_before_starting_dnsmasq(tmp_path):
     assert result.returncode == 1
     assert argv is None
     assert "no usable nameserver" in result.stderr
+
+
+# dig stand-in: records the server it was asked (@...), answers the A query
+# for raw.githubusercontent.com as that server does on a runner with the
+# egress proxy: its resolver with the proxy's loopback address, the others
+# with the real host's addresses.
+DIG_PROXY_RUNNER = """#!/bin/sh
+for arg; do case "$arg" in @*) server="${arg#@}" ;; esac; done
+echo "dig $server" >>"$CALLS"
+case "$server" in
+  127.0.0.100) echo 127.0.0.2 ;;
+  127.0.0.53|168.63.129.16) echo 185.199.108.133; echo 185.199.109.133 ;;
+esac
+"""
+
+# getent stand-in: the system resolver of a runner with the egress proxy,
+# which asks 127.0.0.100 first.
+GETENT_LOOPBACK_FIRST = """#!/bin/sh
+echo "getent $*" >>"$CALLS"
+echo "127.0.0.2       STREAM raw.githubusercontent.com"
+echo "127.0.0.2       DGRAM"
+echo "185.199.110.133 STREAM"
+"""
+
+
+def _calls(tmp_path: Path) -> list[str]:
+    calls = tmp_path / "calls"
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+def _saved_raw(tmp_path: Path) -> str | None:
+    saved = tmp_path / "state" / "raw-upstream-addr"
+    return saved.read_text().strip() if saved.exists() else None
+
+
+def test_raw_upstream_is_asked_of_the_usable_resolvers_not_the_egress_proxy(tmp_path):
+    """#180: the real raw.githubusercontent.com address, not the proxy's 127.0.0.2."""
+    result, argv = _localhost_dns(tmp_path, PROXY_RUNNER_RESOLV_CONF, raw_host=True,
+                                  stubs={"dig": DIG_PROXY_RUNNER, "getent": GETENT_LOOPBACK_FIRST})
+
+    assert result.returncode == 0, result.stderr
+    assert _saved_raw(tmp_path) == "185.199.108.133"
+    assert _calls(tmp_path) == ["dig 127.0.0.53"]
+    assert "--address=/raw.githubusercontent.com/10.1.0.68" in argv
+    assert "could not look up" not in result.stderr
+
+
+def test_raw_upstream_tries_the_next_resolver_when_one_has_no_usable_answer(tmp_path):
+    dig = """#!/bin/sh
+for arg; do case "$arg" in @*) server="${arg#@}" ;; esac; done
+echo "dig $server" >>"$CALLS"
+case "$server" in
+  127.0.0.53) echo ";; communications error to 127.0.0.53#53: timed out"; exit 9 ;;
+  168.63.129.16) echo 185.199.111.133 ;;
+esac
+"""
+    result, _ = _localhost_dns(tmp_path, PROXY_RUNNER_RESOLV_CONF, raw_host=True, stubs={"dig": dig})
+
+    assert result.returncode == 0, result.stderr
+    assert _saved_raw(tmp_path) == "185.199.111.133"
+    assert _calls(tmp_path) == ["dig 127.0.0.53", "dig 168.63.129.16"]
+
+
+def test_raw_upstream_without_dig_takes_getents_first_non_loopback_answer(tmp_path):
+    result, _ = _localhost_dns(tmp_path, PROXY_RUNNER_RESOLV_CONF, raw_host=True,
+                               stubs={"getent": GETENT_LOOPBACK_FIRST}, isolated_path=True)
+
+    assert result.returncode == 0, result.stderr
+    assert _saved_raw(tmp_path) == "185.199.110.133"
+    assert _calls(tmp_path) == ["getent ahostsv4 raw.githubusercontent.com"]
+
+
+def test_raw_upstream_with_only_loopback_answers_is_not_saved(tmp_path):
+    dig = '#!/bin/sh\necho 127.0.0.2\n'
+    getent = '#!/bin/sh\necho "127.0.0.2 STREAM raw.githubusercontent.com"\necho "0.0.0.0 STREAM"\n'
+    result, argv = _localhost_dns(tmp_path, PROXY_RUNNER_RESOLV_CONF, raw_host=True,
+                                  stubs={"dig": dig, "getent": getent})
+
+    assert result.returncode == 0, result.stderr
+    assert _saved_raw(tmp_path) is None
+    assert "could not look up the real raw.githubusercontent.com" in result.stderr
+    assert "--address=/raw.githubusercontent.com/10.1.0.68" in argv
+
+
+def test_raw_upstream_never_saves_this_machines_address(tmp_path):
+    """After a restart the system resolver answers the name with this machine."""
+    getent = '#!/bin/sh\necho "10.1.0.68 STREAM raw.githubusercontent.com"\n'
+    result, _ = _localhost_dns(tmp_path, "nameserver 127.0.0.53\n", raw_host=True,
+                               stubs={"getent": getent}, isolated_path=True)
+
+    assert result.returncode == 0, result.stderr
+    assert _saved_raw(tmp_path) is None
+    assert "could not look up" in result.stderr
+
+
+def test_a_saved_loopback_raw_upstream_is_discarded_and_looked_up_again(tmp_path):
+    result, _ = _localhost_dns(tmp_path, PROXY_RUNNER_RESOLV_CONF, raw_host=True,
+                               stubs={"dig": DIG_PROXY_RUNNER}, saved_raw="127.0.0.2\n")
+
+    assert result.returncode == 0, result.stderr
+    assert "discarding the saved raw.githubusercontent.com address 127.0.0.2" in result.stderr
+    assert _saved_raw(tmp_path) == "185.199.108.133"
+    assert _calls(tmp_path) == ["dig 127.0.0.53"]
+
+
+def test_a_saved_public_raw_upstream_is_kept_without_a_lookup(tmp_path):
+    result, _ = _localhost_dns(tmp_path, PROXY_RUNNER_RESOLV_CONF, raw_host=True,
+                               stubs={"dig": DIG_PROXY_RUNNER, "getent": GETENT_LOOPBACK_FIRST},
+                               saved_raw="185.199.109.133\n")
+
+    assert result.returncode == 0, result.stderr
+    assert _saved_raw(tmp_path) == "185.199.109.133"
+    assert _calls(tmp_path) == []
+    assert "discarding" not in result.stderr

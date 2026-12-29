@@ -91,8 +91,11 @@
 #                   machine's address and the certificate names it. Every
 #                   raw.githubusercontent.com fetch on this machine then
 #                   reaches the emulator. It serves its own repositories and
-#                   fetches any other from the real host, at the address
-#                   looked up before the switch (raw-upstream-addr).
+#                   fetches any other from the real host, at its first
+#                   non-loopback IPv4 address from the resolvers dnsmasq
+#                   forwards to (with dig; getent without it), never the
+#                   egress proxy's 127.0.0.100 (#180). Saved in
+#                   raw-upstream-addr and reused on later starts.
 #   CI_STACK_RAW_ADDR  with CI_STACK_RAW_HOST: answer raw.githubusercontent.com
 #                   with this IPv4 address instead of this machine's, added
 #                   to lo. For a client that refuses private addresses
@@ -437,6 +440,33 @@ dns_upstreams() {
   awk '$1 == "nameserver" && $2 != "127.0.0.2" && $2 != "127.0.0.100" && !seen[$2]++ { print $2 }' "$1"
 }
 
+# The first address on stdin (one per line, extra fields ignored) the
+# emulator can fetch the real raw host from: IPv4, not loopback or 0.*
+# (both reach this machine), and not this machine's address $1.
+usable_raw_addr() {
+  awk -v self="$1" '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $1 !~ /^(127|0)\./ && $1 != self { print $1; exit }'
+}
+
+# The real address of RAW_NAME (usable_raw_addr, this machine being $1),
+# asked of the resolvers $2... (dns_upstreams) in order with dig, so never
+# of the egress proxy's 127.0.0.100, which can answer with its own loopback
+# address (#180). Falls back to getent and the system resolvers when dig is
+# missing or none of them answers. Prints nothing if no answer is usable.
+raw_upstream_addr() {
+  local self="$1" server addr
+  shift
+  if command -v dig >/dev/null; then
+    for server in "$@"; do
+      addr="$({ dig +short +time=2 +tries=1 @"$server" A "$RAW_NAME" 2>/dev/null || true; } | usable_raw_addr "$self")"
+      if [ -n "$addr" ]; then
+        echo "$addr"
+        return 0
+      fi
+    done
+  fi
+  { getent ahostsv4 "$RAW_NAME" || true; } | usable_raw_addr "$self"
+}
+
 # Resolve HOST (*.localhost) to this machine's own address for every client;
 # see CI_STACK_LOCALHOST_DNS above. Idempotent.
 localhost_dns() {
@@ -505,13 +535,20 @@ localhost_dns() {
     echo "$name -> $addr"
   done
   if [ "$RAW_HOST" = 1 ]; then
-    # The real address, looked up while the name still resolves to it, so
-    # the emulator can fetch repositories it does not have. Kept across
-    # restarts: by then the name resolves here.
-    if [ ! -s "$DIR/raw-upstream-addr" ]; then
-      getent ahostsv4 "$RAW_NAME" | awk 'NR == 1 { print $1 }' >"$DIR/raw-upstream-addr" || true
+    # The real address, so the emulator can fetch repositories it does not
+    # have, asked of the upstream resolvers (raw_upstream_addr). Kept across
+    # restarts, when the name resolves here, unless it is not usable (a
+    # loopback answer an earlier version saved).
+    local raw_upstream=""
+    if [ -s "$DIR/raw-upstream-addr" ]; then
+      raw_upstream="$(usable_raw_addr "$ip" <"$DIR/raw-upstream-addr")"
+      [ -n "$raw_upstream" ] ||
+        echo "CI_STACK_RAW_HOST: discarding the saved $RAW_NAME address $(head -n 1 "$DIR/raw-upstream-addr"), not usable" >&2
     fi
-    if [ ! -s "$DIR/raw-upstream-addr" ] || [ "$(cat "$DIR/raw-upstream-addr")" = "$ip" ]; then
+    [ -n "$raw_upstream" ] || raw_upstream="$(raw_upstream_addr "$ip" "${upstreams[@]}")"
+    if [ -n "$raw_upstream" ]; then
+      echo "$raw_upstream" >"$DIR/raw-upstream-addr"
+    else
       echo "CI_STACK_RAW_HOST: could not look up the real $RAW_NAME; other repositories will 404" >&2
       rm -f "$DIR/raw-upstream-addr"
     fi
